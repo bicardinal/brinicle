@@ -1,25 +1,22 @@
 services:
   brinicle:
     build: .
+    image: brinicle
     container_name: brinicle
     ports:
       - "1984:1984"
     volumes:
-      - ./brinicle_data:/app/data
+      - brinicle_data:/data
     environment:
-      - PYTHONUNBUFFERED=1
-      - LOG_LEVEL=INFO
+      - BRINICLE_THREADS=0  # 0 = number of CPUs (min 4)
     deploy:
       resources:
         limits:
           memory: 1gb
-    # mem_limit: 1gb
-    # memswap_limit: 1gb
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:1984/"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
+    # On stop the server lets running builds finish; give it as long as your
+    # largest build takes before Docker sends SIGKILL.
+    stop_grace_period: 10m
 
+volumes:
+  brinicle_data:

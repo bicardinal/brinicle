@@ -2,6 +2,8 @@ from ._brinicle import AutocompleteConfig
 from ._brinicle import LexicalConfig
 from ._brinicle import VectorEngine
 from .autocomplete_search import AutocompleteEngine
+from .client import BrinicleError
+from .client import Client
 from .item_search import ItemSearchEngine
 from .lexical_encoder import LexicalEncoder
 from .lexical_encoder import _fnv1a_32
@@ -20,4 +22,6 @@ __all__ = [
     "get_cached_tokenizer",
     "clear_tokenizer_cache",
     "PayloadStore",
+    "Client",
+    "BrinicleError",
 ]

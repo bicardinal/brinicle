@@ -1,0 +1,10 @@
+.git
+local_wheels
+wheelhouse
+build
+build-*
+dist
+**/__pycache__
+**/*.so
+brinicle_data
+data

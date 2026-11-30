@@ -1,4 +1,4 @@
-.PHONY: install dev test clean docker-build docker-run docker-stop docker-clean help
+.PHONY: install dev test clean server test-server docker-smoke docker-build docker-run docker-stop docker-clean help
 
 PYTHON := python3
 PIP := pip3
@@ -12,7 +12,10 @@ help:
 	@echo "  make install      - Install dependencies"
 	@echo "  make dev          - Run development server"
 	@echo "  make clean        - Clean up cache and temp files"
+	@echo "  make server       - Build brinicle-server (native, into build-server/)"
+	@echo "  make test-server  - Build brinicle-server and run tests/server_test.py"
 	@echo "  make docker-build - Build Docker image"
+	@echo "  make docker-smoke - Check the built image end to end through a published port"
 	@echo "  make docker-run   - Run Docker container"
 	@echo "  make docker-run-limitless   - Run Docker container w/o limit"
 	@echo "  make docker-stop  - Stop Docker container"
@@ -29,6 +32,13 @@ install:
 dev:
 	uvicorn ref.api:app --host $(HOST) --port $(PORT) --reload
 
+server:
+	cmake -S server -B build-server -DBRINICLE_MARCH=native
+	cmake --build build-server -j
+
+test-server: server
+	PYTHONPATH=$(CURDIR) BRINICLE_SERVER_BIN=build-server/brinicle-server $(PYTHON) tests/server_test.py
+
 
 clean:
 	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
@@ -41,14 +51,15 @@ clean:
 docker-build:
 	docker build -t $(DOCKER_IMAGE) .
 
+docker-smoke:
+	scripts/docker_smoke_test.sh $(DOCKER_IMAGE)
+
 docker-run:
-	docker rm -f brinicle 2>/dev/null || true
+	docker rm -f $(DOCKER_CONTAINER) 2>/dev/null || true
 	docker run -d \
 	  --name $(DOCKER_CONTAINER) \
 	  -p $(PORT):1984 \
-	  -v ./brinicle_data:/app/data \
-	  -e PYTHONUNBUFFERED=1 \
-	  -e LOG_LEVEL=INFO \
+	  -v brinicle_data:/data \
 	  --memory="1gb" \
 	  --memory-swap="1gb" \
 	  --cpus="2"  \
@@ -57,13 +68,11 @@ docker-run:
 	@echo "Container started. API available at http://localhost:$(PORT)"
 
 docker-run-limitless:
-	docker rm -f brinicle 2>/dev/null || true
+	docker rm -f $(DOCKER_CONTAINER) 2>/dev/null || true
 	docker run -d \
 	  --name $(DOCKER_CONTAINER) \
 	  -p $(PORT):1984 \
-	  -v ./brinicle_data:/app/data \
-	  -e PYTHONUNBUFFERED=1 \
-	  -e LOG_LEVEL=INFO \
+	  -v brinicle_data:/data \
 	  --restart unless-stopped \
 	  $(DOCKER_IMAGE)
 	@echo "Container started. API available at http://localhost:$(PORT)"
@@ -79,7 +88,7 @@ docker-logs:
 	docker logs -f $(DOCKER_CONTAINER)
 
 docker-shell:
-	docker exec -it $(DOCKER_CONTAINER) /bin/bash
+	docker exec -it $(DOCKER_CONTAINER) /bin/sh
 
 docker-compose-build:
 	docker-compose up --build

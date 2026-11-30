@@ -1,53 +1,62 @@
-# FROM python:3.14-slim
-FROM mirror2.chabokan.net/python:3.14-slim-trixie
+# syntax=docker/dockerfile:1
+# brinicle-server: the vector engine over HTTP, no Python in the image.
+#
+#   docker build -t brinicle .
+#   docker run -p 1984:1984 -v brinicle_data:/data brinicle
+#
+# Build arguments:
+#   BRINICLE_MARCH  -march for the engine (default x86-64-v3 = AVX2 + FMA;
+#                   x86-64-v4 for AVX-512 hosts). SIMD is chosen at compile
+#                   time, so the image runs only on CPUs with these features.
+#   BUILD_IMAGE / RUN_IMAGE  base images, e.g. to use a registry mirror.
+#   APT_MIRROR      replaces http://deb.debian.org in apt sources,
+#                   e.g. --build-arg APT_MIRROR=https://mirror.example.org
+#
+# The Debian base images have no CA certificates, so an HTTPS apt mirror needs
+# the host's bundle. It is mounted only while apt runs and is not kept:
+#   --secret id=ca,src=/etc/ssl/certs/ca-certificates.crt
 
-RUN set -eux; \
-    rm -f /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; \
-    rm -rf /var/lib/apt/lists/*; \
-    printf '%s\n' \
-      'Acquire::Check-Valid-Until "false";' \
-      'Acquire::Retries "3";' \
-      'Acquire::http::No-Cache "true";' \
-      'Acquire::https::No-Cache "true";' \
-      > /etc/apt/apt.conf.d/99mirror-workarounds; \
-    printf '%s\n' \
-      'deb https://repo.abrha.net/debian trixie main contrib non-free' \
-      'deb https://repo.abrha.net/debian trixie-updates main contrib non-free' \
-      'deb https://repo.abrha.net/debian-security trixie-security main contrib non-free' \
-      > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-        libgomp1 \
-        libstdc++6 \
-        curl; \
+ARG BUILD_IMAGE=debian:trixie
+ARG RUN_IMAGE=debian:trixie-slim
+
+FROM ${BUILD_IMAGE} AS build
+ARG APT_MIRROR=
+ARG BRINICLE_MARCH=x86-64-v3
+RUN --mount=type=secret,id=ca,target=/etc/ssl/certs/ca-certificates.crt,required=false \
+    set -eux; \
+    if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    apt-get install -y --no-install-recommends g++ cmake make; \
     rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY brinicle/src brinicle/src
+COPY server server
+RUN set -eux; \
+    cmake -S server -B build -DBRINICLE_MARCH="${BRINICLE_MARCH}"; \
+    cmake --build build -j"$(nproc)"; \
+    strip build/brinicle-server; \
+    mkdir /out; \
+    cp build/brinicle-server /out/; \
+    cp "$(g++ -print-file-name=libgomp.so.1)" /out/
 
-# RUN apt-get update && apt-get install -y \
-#     libgomp1 \
-#     libstdc++6 \
-#     curl \
-#     && rm -rf /var/lib/apt/lists/*
+# The runtime stage needs only libgomp from the toolchain, taken from the
+# build stage above, so it runs no apt and needs no network.
+FROM ${RUN_IMAGE}
+COPY --from=build /out/libgomp.so.1 /usr/local/lib/
+COPY --from=build /out/brinicle-server /usr/local/bin/
+RUN set -eux; \
+    ldconfig; \
+    useradd --system --uid 10001 --no-create-home brinicle; \
+    mkdir /data; \
+    chown brinicle /data
 
-WORKDIR /app
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-ENV PYTHONPATH="/app"
-
-COPY brinicle/ ./brinicle/
-
-RUN mkdir -p ./app/data/indices
-
-ENV PYTHONPATH="${PYTHONPATH}:/app"
-
+USER brinicle
+ENV BRINICLE_DATA_DIR=/data \
+    BRINICLE_PORT=1984
+VOLUME /data
 EXPOSE 1984
-
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD python -c "import requests; requests.get('http://localhost:1984/')" || exit 1
-
-# run the FastAPI application. workers must be one
-CMD ["uvicorn", "brinicle.ref.api:app", "--host", "0.0.0.0", "--port", "1984", "--no-access-log", "--workers", "1"]
-# CMD ["uvicorn", "brinicle.ref.item_search_api:app", "--host", "0.0.0.0", "--port", "1984", "--no-access-log", "--workers", "1"]
-
-# ----------------------------------
+    CMD ["brinicle-server", "healthcheck"]
+ENTRYPOINT ["brinicle-server"]

@@ -1,0 +1,11 @@
+# brinicle/ref/Dockerfile copies the host-built extension, so unlike the
+# root .dockerignore this one keeps *.so.
+.git
+local_wheels
+wheelhouse
+build
+build-*
+dist
+**/__pycache__
+brinicle_data
+data

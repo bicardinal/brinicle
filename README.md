@@ -46,6 +46,27 @@ engine.finalize()
 print(engine.search(q, k=10))
 ["42", "318", "7", "901", "114", "68", "529", "203", "771", "16"]
 ```
+
+### Docker
+
+The same engine is also available as a small C++ HTTP server (no Python in the image):
+
+```bash
+docker build -t brinicle .
+docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 brinicle
+```
+
+```python
+from brinicle import Client
+
+c = Client("http://localhost:1984")
+c.create_index("docs", dim=D)
+c.ingest("docs", [str(i) for i in range(n)], X, mode="build")
+print(c.search("docs", q, k=10))
+```
+
+The server and the library read and write the same index files, so you can build in-process and serve from the container. See [docs/docker.md](docs/docker.md).
+
 ---
 
 ## Benchmark
