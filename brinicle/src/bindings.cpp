@@ -193,7 +193,7 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("dist_func") = "l2",
 		py::arg("lexical_config") = ghnsw::LexicalConfig(),
 		py::arg("autocomplete_config") = ghnsw::AutocompleteConfig(),
-		py::arg("n_shards") = 1
+		py::arg("n_shards") = 0  // 0: from the manifest of an existing index, else 1
 		)
 
 

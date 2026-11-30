@@ -439,7 +439,7 @@ For unconditional compaction, use `rebuild_compact()`.
 
 To load an existing index, create `VectorEngine` with the same `index_path`.
 
-If the dimension is already stored in the index, use `dim=0`.
+If the dimension is already stored in the index, use `dim=0`. The shard count, distance function, HNSW parameters and scorer configs are read from the index's manifest too, so `n_shards` does not need to be repeated.
 
 ```python
 engine = brinicle.VectorEngine(

@@ -225,6 +225,10 @@ public:
 			}
 			throw std::runtime_error(error_message);
 		}
+		// Held while the file is open: cleanup_orphaned_temps() deletes a
+		// pending ingest file only when it can take this lock, i.e. when the
+		// writer that owned it is gone (in this or any other process).
+		::flock(fd_, LOCK_EX | LOCK_NB);
 	}
 
 	void ingest(const std::string& external_id, const float* vec) {
@@ -319,7 +323,7 @@ public:
 
 		bool iexists = false;
 		if (file_exists(main_path_)) {
-			main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_));
+			main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 			main_size_ = main_idx_->active_size();
 			main_stamp_ = file_stamp(main_path_);
 			dim_ = main_idx_->dim();
@@ -329,7 +333,7 @@ public:
 			throw std::invalid_argument("dim must be greater than 0");
 		}
 		if (file_exists(delta_path_)) {
-			delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_));
+			delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 			delta_size_ = delta_idx_->active_size();
 			delta_stamp_ = file_stamp(delta_path_);
 		}
@@ -594,15 +598,17 @@ public:
 			throw std::runtime_error("finalize: no pending ingest");
 		}
 
-		writer_.finalize();
 		const std::string tmp_prefix_base = default_tmp_prefix_base_();
 
 		if (build_params.M <= 0) build_params = params_;
 
 		const size_t new_vectors = writer_.n();
 
-		// acquire exclusive lock
+		// acquire exclusive lock. The pending file is closed (dropping its
+		// flock) only after this, so another process's cleanup never sees it
+		// unlocked.
 		CombinedLock lock(lock_path_);
+		writer_.finalize();
 		force_reload_indices();
 		cleanup_orphaned_temps();
 
@@ -684,7 +690,7 @@ public:
 		const std::string tmp = unique_temp_file(tmp_base);
 
 		{
-			ghnsw::Index builder(vectors_path, external_ids, dim_, build_params, tmp, dist_func_);
+			ghnsw::Index builder(vectors_path, external_ids, dim_, build_params, tmp, dist_func_, &scorer_cfgs_);
 			builder.fit();
 		}
 
@@ -742,7 +748,7 @@ public:
 		}
 
 		{
-			ghnsw::Index builder(alive_vec_path, alive_ids, dim_, build_params, tmp_prefix, dist_func_);
+			ghnsw::Index builder(alive_vec_path, alive_ids, dim_, build_params, tmp_prefix, dist_func_, &scorer_cfgs_);
 			builder.fit();
 		}
 
@@ -756,6 +762,13 @@ public:
 		delta_idx_.reset();
 		delta_size_ = 0;
 		unlink_noexcept(delta_path_);
+	}
+
+	// Removes temp files a crashed build or ingest left behind. Also runs on
+	// every finalize and destroy.
+	void cleanup_temps() {
+		CombinedLock lock(lock_path_);
+		cleanup_orphaned_temps();
 	}
 
 	bool has_index() const noexcept { return main_idx_ || delta_idx_; }
@@ -876,7 +889,7 @@ private:
 
 		if (current_main != main_stamp_) {
 			if (current_main.ino != 0) {
-				main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_));
+				main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 				main_size_ = main_idx_->active_size();
 			} else {
 				main_idx_.reset();
@@ -887,7 +900,7 @@ private:
 
 		if (current_delta != delta_stamp_) {
 			if (current_delta.ino != 0) {
-				delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_));
+				delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 				delta_size_ = delta_idx_->active_size();
 			} else {
 				delta_idx_.reset();
@@ -900,7 +913,7 @@ private:
 	void force_reload_indices() {
 		// used by write operations after acquiring lock
 		if (file_exists(main_path_)) {
-			main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_));
+			main_idx_.reset(new ghnsw::Index(main_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 			main_size_ = main_idx_->active_size();
 			main_stamp_ = file_stamp(main_path_);
 		} else {
@@ -909,7 +922,7 @@ private:
 			main_stamp_ = {};
 		}
 		if (file_exists(delta_path_)) {
-			delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_));
+			delta_idx_.reset(new ghnsw::Index(delta_path_, params_.ef_search, dist_func_, &scorer_cfgs_));
 			delta_size_ = delta_idx_->active_size();
 			delta_stamp_ = file_stamp(delta_path_);
 		} else {
@@ -928,8 +941,46 @@ private:
 		return base_index_path_ + ".tmp";
 	}
 
+	// Caller holds the index lock (CombinedLock on lock_path_). Every build,
+	// merge, rebuild and export temp file exists only while some writer holds
+	// that lock, so any found now is from a writer that died. Pending ingest
+	// files exist outside the lock; their writer holds an flock on them, so
+	// one is removed only if that lock can be taken.
 	void cleanup_orphaned_temps() {
-		// could scan for .tmp files and remove them. tired, perhaps later.
+		namespace fs = std::filesystem;
+		const fs::path base(base_index_path_);
+		const fs::path dir = base.has_parent_path() ? base.parent_path() : fs::path(".");
+		const std::string prefix = base.filename().string() + ".";
+
+		static const char* const kBuildTemps[] = {
+			"tmp.", "main.new", "delta.new.", "delta.combined.tmp.", "merged.tmp.",
+			"export.tmp.", "compact.vec.tmp.", "alive.tmp.",
+		};
+
+		std::error_code ec;
+		for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+			const std::string name = it->path().filename().string();
+			if (name.compare(0, prefix.size(), prefix) != 0) continue;
+			const std::string rest = name.substr(prefix.size());
+			const std::string path = it->path().string();
+
+			if (rest.compare(0, 11, "ingest.tmp.") == 0) {
+				if (path == pending_vec_path_) continue;
+				const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+				if (fd < 0) continue;
+				if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+					unlink_noexcept(path);
+				}
+				::close(fd);
+				continue;
+			}
+			for (const char* t : kBuildTemps) {
+				if (rest.compare(0, std::strlen(t), t) == 0) {
+					unlink_noexcept(path);
+					break;
+				}
+			}
+		}
 	}
 
 	// internal delete without acquiring lock (already locked by caller)
@@ -952,7 +1003,7 @@ private:
 		const std::string tmp = unique_temp_file(tmp_prefix_base);
 
 		{
-			ghnsw::Index builder(writer_.path(), writer_.ids(), dim_, build_params, tmp, dist_func_);
+			ghnsw::Index builder(writer_.path(), writer_.ids(), dim_, build_params, tmp, dist_func_, &scorer_cfgs_);
 			builder.fit();
 		}
 
@@ -987,7 +1038,7 @@ private:
 		build_params.save_path = tmp_delta;
 
 		{
-			ghnsw::Index builder(combined_vec_path, combined_ids, dim_, build_params, tmp, dist_func_);
+			ghnsw::Index builder(combined_vec_path, combined_ids, dim_, build_params, tmp, dist_func_, &scorer_cfgs_);
 			builder.fit();
 		}
 
@@ -1039,7 +1090,7 @@ private:
 		build_params.save_path = tmp_main;
 
 		{
-			ghnsw::Index builder(merged_vec_path, merged_ids, dim_, build_params, tmp, dist_func_);
+			ghnsw::Index builder(merged_vec_path, merged_ids, dim_, build_params, tmp, dist_func_, &scorer_cfgs_);
 			builder.fit();
 		}
 
@@ -1087,45 +1138,38 @@ private:
 	}
 
 
+	// Builds this engine's scorer configs. They are passed to every Index it
+	// opens or builds, so engines with different configs can share a process.
 	void configure_scorers_once_() {
-		if (dist_func_ == "lexical") {
-			ops::LexicalScorerConfig build_cfg;
-			build_cfg.w_title    = lexical_cfg_.build_title_weight;
-			build_cfg.w_attr     = lexical_cfg_.build_attr_weight;
-			build_cfg.w_category = lexical_cfg_.build_category_weight;
-			build_cfg.w_subcategory    = lexical_cfg_.build_subcategory_weight;
-			build_cfg.w_vector = lexical_cfg_.build_vector_weight;
+		const auto& l = lexical_cfg_;
+		auto& lb = scorer_cfgs_.lexical_build;
+		lb.w_title = l.build_title_weight;
+		lb.w_attr = l.build_attr_weight;
+		lb.w_category = l.build_category_weight;
+		lb.w_subcategory = l.build_subcategory_weight;
+		lb.w_vector = l.build_vector_weight;
+		lb.title_alpha = l.build_title_alpha;
+		lb.title_beta = l.build_title_beta;
+		lb.category_penalty = l.build_category_penalty;
+		lb.vector_normalized = l.vector_normalized;
+		ops::prepare_lexical_config(lb);
 
-			build_cfg.title_alpha = lexical_cfg_.build_title_alpha;
-			build_cfg.title_beta  = lexical_cfg_.build_title_beta;
-			build_cfg.category_penalty  = lexical_cfg_.build_category_penalty;
-			build_cfg.vector_normalized  = lexical_cfg_.vector_normalized;
-			ops::set_build_lexical_config(build_cfg);
+		auto& ls = scorer_cfgs_.lexical_search;
+		ls.w_title = l.search_title_weight;
+		ls.w_attr = l.search_attr_weight;
+		ls.w_category = l.search_category_weight;
+		ls.w_subcategory = l.search_subcategory_weight;
+		ls.w_vector = l.search_vector_weight;
+		ls.title_alpha = l.search_title_alpha;
+		ls.title_beta = l.search_title_beta;
+		ls.category_penalty = l.search_category_penalty;
+		ls.vector_normalized = l.vector_normalized;
+		ops::prepare_lexical_config(ls);
 
-			ops::LexicalScorerConfig search_cfg;
-			search_cfg.w_title    = lexical_cfg_.search_title_weight;
-			search_cfg.w_attr     = lexical_cfg_.search_attr_weight;
-			search_cfg.w_category = lexical_cfg_.search_category_weight;
-			search_cfg.w_subcategory = lexical_cfg_.search_subcategory_weight;
-			search_cfg.w_vector = lexical_cfg_.search_vector_weight;
-
-			search_cfg.title_alpha = lexical_cfg_.search_title_alpha;
-			search_cfg.title_beta  = lexical_cfg_.search_title_beta;
-			search_cfg.category_penalty  = lexical_cfg_.search_category_penalty;
-			search_cfg.vector_normalized  = lexical_cfg_.vector_normalized;
-			ops::set_search_lexical_config(search_cfg);
-
-		} else if (dist_func_ == "autocomplete") {
-			ops::AutocompleteScorerConfig build_cfg;
-			build_cfg.length_penalty = autocomplete_cfg_.build_length_penalty;
-			build_cfg.position_decay = autocomplete_cfg_.build_position_decay;
-			ops::set_build_autocomplete_config(build_cfg);
-
-			ops::AutocompleteScorerConfig search_cfg;
-			search_cfg.length_penalty = autocomplete_cfg_.search_length_penalty;
-			search_cfg.position_decay = autocomplete_cfg_.search_position_decay;
-			ops::set_search_autocomplete_config(search_cfg);
-		}
+		scorer_cfgs_.autocomplete_build.length_penalty = autocomplete_cfg_.build_length_penalty;
+		scorer_cfgs_.autocomplete_build.position_decay = autocomplete_cfg_.build_position_decay;
+		scorer_cfgs_.autocomplete_search.length_penalty = autocomplete_cfg_.search_length_penalty;
+		scorer_cfgs_.autocomplete_search.position_decay = autocomplete_cfg_.search_position_decay;
 	}
 
 	std::string base_index_path_;
@@ -1156,6 +1200,7 @@ private:
 
 	ghnsw::LexicalConfig lexical_cfg_;
 	ghnsw::AutocompleteConfig autocomplete_cfg_;
+	ghnsw::ScorerConfigs scorer_cfgs_;
 
 };
 }

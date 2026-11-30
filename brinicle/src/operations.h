@@ -10,17 +10,10 @@
 namespace ops {
 
 
-#if (defined(__clang__) && __clang_major__ >= 16) || (defined(__GNUC__) && __GNUC__ >= 14)
-#  if defined(__AVX512F__) && defined(__AVX512VL__)
-#    define HAS_AVX512_REDUCE 1
-#  endif
-#endif
-
+// Horizontal sum of 8 floats. (There is no _mm256_reduce_add_ps in GCC, so
+// AVX-512 builds use this too.)
 static inline float hsum256_ps(__m256 v) noexcept
 {
-#if defined(HAS_AVX512_REDUCE)
-	return _mm256_reduce_add_ps(v);
-#else
 	__m128 lo = _mm256_castps256_ps128(v);
 	__m128 hi = _mm256_extractf128_ps(v, 1);
 	__m128 sum = _mm_add_ps(lo, hi);
@@ -31,7 +24,6 @@ static inline float hsum256_ps(__m256 v) noexcept
 	sum        = _mm_add_ss(sum, shuf);
 
 	return _mm_cvtss_f32(sum);
-#endif
 }
 
 
@@ -1146,17 +1138,23 @@ inline float autocomplete_distance_impl(
 }
 
 
-void set_build_lexical_config(LexicalScorerConfig& cfg) {
+// Fills the derived fields (function pointers, fast path) from the weights.
+inline void prepare_lexical_config(LexicalScorerConfig& cfg) noexcept {
 	cfg.vector_distance_fn = cfg.vector_normalized ? norm_cosine_distance_hybrid : general_cosine_distance_hybrid;
 	cfg.fast_path = resolve_lexical_fast_path(cfg);
 	cfg.title_distance_fn = tversky_distance_packed_title_tf_search;
+}
+
+// The process-wide configs below are kept for callers of the plain
+// three-argument scorers. ghnsw::Index does not use them: each index carries
+// its own configs and calls the *_ctx scorers further down.
+void set_build_lexical_config(LexicalScorerConfig& cfg) {
+	prepare_lexical_config(cfg);
 	g_build_cfg = cfg;
 }
 
 void set_search_lexical_config(LexicalScorerConfig& cfg) {
-	cfg.vector_distance_fn = cfg.vector_normalized ? norm_cosine_distance_hybrid : general_cosine_distance_hybrid;
-	cfg.fast_path = resolve_lexical_fast_path(cfg);
-	cfg.title_distance_fn = tversky_distance_packed_title_tf_search;
+	prepare_lexical_config(cfg);
 	g_search_cfg = cfg;
 }
 
@@ -1198,6 +1196,29 @@ float autocomplete_distance_search(
 	std::size_t dim
 ) noexcept {
 	return autocomplete_distance_impl(a, b, dim, g_ac_search_cfg, true);
+}
+
+// Scorers that take their config through ctx (a LexicalScorerConfig* or an
+// AutocompleteScorerConfig*), so indexes with different configs can live in
+// one process.
+inline float lexical_distance_build_ctx(const float* __restrict a, const float* __restrict b,
+                                        std::size_t dim, const void* ctx) noexcept {
+	return lexical_structured_distance_impl(a, b, dim, *static_cast<const LexicalScorerConfig*>(ctx), false);
+}
+
+inline float lexical_distance_search_ctx(const float* __restrict a, const float* __restrict b,
+                                         std::size_t dim, const void* ctx) noexcept {
+	return lexical_structured_distance_impl(a, b, dim, *static_cast<const LexicalScorerConfig*>(ctx), true);
+}
+
+inline float autocomplete_distance_build_ctx(const float* __restrict a, const float* __restrict b,
+                                             std::size_t dim, const void* ctx) noexcept {
+	return autocomplete_distance_impl(a, b, dim, *static_cast<const AutocompleteScorerConfig*>(ctx), false);
+}
+
+inline float autocomplete_distance_search_ctx(const float* __restrict a, const float* __restrict b,
+                                              std::size_t dim, const void* ctx) noexcept {
+	return autocomplete_distance_impl(a, b, dim, *static_cast<const AutocompleteScorerConfig*>(ctx), true);
 }
 
 }

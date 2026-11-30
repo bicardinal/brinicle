@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -180,6 +181,9 @@ public:
 			if (!out) {
 				throw std::runtime_error("failed to write manifest temp file");
 			}
+			// Full float precision, so a reopened index scores exactly like the one
+			// that wrote the manifest (the default 6 digits rounded the weights).
+			out << std::setprecision(std::numeric_limits<float>::max_digits10);
 
 			out << "magic=biscuits_can_fly\n";
 			out << "generation=" << generation_ << "\n";
@@ -325,6 +329,9 @@ public:
 			if (!out) {
 				throw std::runtime_error("failed to write manifest temp file");
 			}
+			// Full float precision, so a reopened index scores exactly like the one
+			// that wrote the manifest (the default 6 digits rounded the weights).
+			out << std::setprecision(std::numeric_limits<float>::max_digits10);
 
 			out << "magic=biscuits_can_fly\n";
 			out << "generation=" << generation_ << "\n";
@@ -1107,6 +1114,9 @@ public:
 			if (!out) {
 				throw std::runtime_error("failed to write manifest temp file after delete");
 			}
+			// Full float precision, so a reopened index scores exactly like the one
+			// that wrote the manifest (the default 6 digits rounded the weights).
+			out << std::setprecision(std::numeric_limits<float>::max_digits10);
 
 			out << "magic=biscuits_can_fly\n";
 			out << "generation=" << generation_ << "\n";
@@ -1149,6 +1159,9 @@ public:
 		if (!out) {
 			throw std::runtime_error("failed to write manifest temp file after rebuild_compact");
 		}
+		// Full float precision, so a reopened index scores exactly like the one
+		// that wrote the manifest (the default 6 digits rounded the weights).
+		out << std::setprecision(std::numeric_limits<float>::max_digits10);
 
 		out << "magic=biscuits_can_fly\n";
 		out << "generation=" << generation_ << "\n";
@@ -1199,6 +1212,9 @@ public:
 			if (!out) {
 				throw std::runtime_error("failed to write manifest temp file after optimize_graph");
 			}
+			// Full float precision, so a reopened index scores exactly like the one
+			// that wrote the manifest (the default 6 digits rounded the weights).
+			out << std::setprecision(std::numeric_limits<float>::max_digits10);
 
 			out << "magic=biscuits_can_fly\n";
 			out << "generation=" << generation_ << "\n";
@@ -1222,6 +1238,23 @@ public:
 	void close() {
 		std::unique_lock<std::shared_mutex> state(state_mu_);
 		close_unlocked_();
+	}
+
+	// Reloads segments another instance or process changed, now rather than
+	// on the next search.
+	void refresh() {
+		(void)read_lock_();
+	}
+
+	// Removes temp files a crashed writer left behind, shard by shard. Safe
+	// while other instances or processes use the index: each shard is cleaned
+	// under its own index lock.
+	void cleanup_temps() {
+		for (auto& shard : shards_) {
+			if (shard) shard->cleanup_temps();
+		}
+		CombinedLock lock(global_lock_path_);
+		unlink_noexcept(manifest_path_ + ".tmp");
 	}
 
 	void destroy() {

@@ -71,36 +71,25 @@ static inline void aligned_free64(void* p) {
 
 namespace ghnsw {
 
-using l2func_t = float(*)(const float* __restrict, const float* __restrict, std::size_t) noexcept;
+// Distance between a and b. ctx carries the index's scorer config for the
+// lexical and autocomplete scorers and is unused by the plain metrics.
+using l2func_t = float(*)(const float* __restrict, const float* __restrict, std::size_t, const void*) noexcept;
 
-inline l2func_t l2_distance() noexcept {
-	return &ops::l2_sqr;
+template <float (*F)(const float*, const float*, std::size_t) noexcept>
+inline float plain_scorer(const float* __restrict a, const float* __restrict b, std::size_t d, const void*) noexcept {
+	return F(a, b, d);
 }
 
-inline l2func_t cosine_distance() noexcept {
-	return &ops::cosine_distance;
-}
-
-inline l2func_t dot_product_distance() noexcept {
-	return &ops::dot_product_distance;
-}
-
-inline l2func_t lexical_distance_build() noexcept {
-	return &ops::lexical_structured_distance_build;
-}
-
-inline l2func_t lexical_distance_search() noexcept {
-	return &ops::lexical_structured_distance_search;
-}
-
-inline l2func_t autocomplete_distance_build() noexcept {
-	return &ops::autocomplete_distance_build;
-}
-
-inline l2func_t autocomplete_distance_search() noexcept {
-	return &ops::autocomplete_distance_search;
-}
-
+// Scorer configs an index uses. Each Index keeps its own copy, so indexes with
+// different lexical/autocomplete configs can share a process. The defaults are
+// whatever the process-wide configs hold (ops::set_*_config), which keeps the
+// old behaviour for callers that pass none.
+struct ScorerConfigs {
+	ops::LexicalScorerConfig lexical_build = ops::g_build_cfg;
+	ops::LexicalScorerConfig lexical_search = ops::g_search_cfg;
+	ops::AutocompleteScorerConfig autocomplete_build = ops::g_ac_build_cfg;
+	ops::AutocompleteScorerConfig autocomplete_search = ops::g_ac_search_cfg;
+};
 
 using Pair = std::pair<float,uint32_t>;
 
@@ -322,7 +311,8 @@ public:
 		  std::size_t dim,
 		  const Params& param,
 		  const std::string& tmp_prefix = "buildtmp",
-		  const std::string& dist_func = "l2")
+		  const std::string& dist_func = "l2",
+		  const ScorerConfigs* scorer_cfgs = nullptr)
 	{
 		P_ = param;
 		n_ = external_ids.size();
@@ -336,24 +326,7 @@ public:
 
 		if (n_ == 0 || d_ == 0) throw std::runtime_error("fit: empty dataset");
 
-		if (dist_func == "l2") {
-			scorer_ = l2_distance();
-			scorer_search_ = l2_distance();
-		} else if (dist_func == "cosine_distance") {
-			scorer_ = cosine_distance();
-			scorer_search_ = cosine_distance();
-		} else if (dist_func == "lexical") {
-			scorer_ = lexical_distance_build();
-			scorer_search_ = lexical_distance_search();
-		} else if (dist_func == "autocomplete") {
-			scorer_ = autocomplete_distance_build();
-			scorer_search_ = autocomplete_distance_search();
-		} else if (dist_func == "dot_product_distance") {
-			scorer_ = dot_product_distance();
-			scorer_search_ = dot_product_distance();
-		} else {
-			throw std::runtime_error("invalid distance function name.");
-		}
+		set_scorers_(dist_func, /*search_only=*/false, scorer_cfgs);
 
 		external_ids_ = external_ids;
 		if (external_ids_.size() != n_) {
@@ -399,27 +372,11 @@ public:
 	explicit Index(
 		const std::string& index_path,
 		int ef_search = 64,
-		const std::string& dist_func = "l2"
+		const std::string& dist_func = "l2",
+		const ScorerConfigs* scorer_cfgs = nullptr
 	) {
 
-		if (dist_func == "l2") {
-			scorer_ = l2_distance();
-			scorer_search_ = l2_distance();
-		}  else if (dist_func == "cosine_distance") {
-			scorer_ = cosine_distance();
-			scorer_search_ = cosine_distance();
-		} else if (dist_func == "lexical") {
-			scorer_ = lexical_distance_search();
-			scorer_search_ = lexical_distance_search();
-		} else if (dist_func == "autocomplete") {
-			scorer_ = autocomplete_distance_search();
-			scorer_search_ = autocomplete_distance_search();
-		}  else if (dist_func == "dot_product_distance") {
-			scorer_ = dot_product_distance();
-			scorer_search_ = dot_product_distance();
-		} else {
-			throw std::runtime_error("invalid distance function name.");
-		}
+		set_scorers_(dist_func, /*search_only=*/true, scorer_cfgs);
 
 		mmap_region_.open_readonly(index_path);
 		if (mmap_region_.size < sizeof(DiskHeader))
@@ -647,7 +604,7 @@ public:
 		ws.next_tag();
 		ws.prepare_heaps(ef);
 		uint32_t ep = entry_point_;
-		float cur_dist = scorer_search_(q_in, vec0(ep), d_); // the order of feeding is really important for lexical case
+		float cur_dist = score_search_(q_in, vec0(ep), d_); // the order of feeding is really important for lexical case
 
 		for (int l = max_level_; l > 0; --l) {
 			bool changed = true;
@@ -660,7 +617,7 @@ public:
 						GHNSW_PREFETCH(vec0(*(p + 4)));
 					}
 					const uint32_t nb = *p;
-					float d_nb = scorer_search_(q_in, vec0(nb), d_);
+					float d_nb = score_search_(q_in, vec0(nb), d_);
 					if (d_nb < cur_dist) {
 						cur_dist = d_nb;
 						ep = nb;
@@ -712,7 +669,7 @@ public:
 				if (ws.is_visited(nb)) continue;
 				ws.mark_visited(nb);
 
-				const float d_nb = scorer_search_(q_in, vec0(nb), l0_.d);
+				const float d_nb = score_search_(q_in, vec0(nb), l0_.d);
 
 				if (ws.best_heap.size() < ef || d_nb < worst_best) {
 					ws.cand_heap.push_back({d_nb, nb});
@@ -1101,7 +1058,7 @@ private:
 		const float* qi = vecX((uint32_t)i);
 
 		uint32_t ep = static_cast<uint32_t>(entry_point_);
-		float cur_dist = scorer_(qi, vecX(ep), d_);
+		float cur_dist = score_build_(qi, vecX(ep), d_);
 		for (int l = max_level_; l > clevel; --l)
 		{
 			bool changed = true;
@@ -1111,7 +1068,7 @@ private:
 				for (const uint32_t* p = beg; p != end; ++p) {
 					uint32_t nb = *p;
 					if (is_deleted(nb)) continue;
-					float d = scorer_(qi, vecX(nb), d_);
+					float d = score_build_(qi, vecX(nb), d_);
 					if (d < cur_dist) {
 						cur_dist = d; ep = nb; changed = true;
 					}
@@ -1135,7 +1092,7 @@ private:
 			std::priority_queue<Pair> cand_heap;
 			std::priority_queue<Pair> best_heap;
 			mark_visited(ep);
-			cur_dist = scorer_(qi, vecX(ep), d_);
+			cur_dist = score_build_(qi, vecX(ep), d_);
 			cand_heap.emplace(-cur_dist, ep);
 			best_heap.emplace(cur_dist, ep);
 			float worst_best = cur_dist;
@@ -1150,7 +1107,7 @@ private:
 					uint32_t nb = *p;
 					if (is_visited(nb) or is_deleted(nb)) continue;
 					mark_visited(nb);
-					float d_nb = scorer_(qi, vecX(nb), d_);
+					float d_nb = score_build_(qi, vecX(nb), d_);
 					if (best_heap.size() < P_.ef_construction || worst_best > d_nb) {
 						cand_heap.emplace(-d_nb, nb);
 						best_heap.emplace(d_nb, nb);
@@ -1290,7 +1247,7 @@ private:
 	    }
 
 	    uint32_t ep = static_cast<uint32_t>(local_entry);
-	    float cur_dist = scorer_(qi, vecX(ep), d_);
+	    float cur_dist = score_build_(qi, vecX(ep), d_);
 
 	    for (int l = local_max_level; l > clevel; --l) {
 	        bool changed = true;
@@ -1303,7 +1260,7 @@ private:
 	            for (uint32_t nb : ws.neighbors_buf) {
 	                if (is_deleted(nb)) continue;
 
-	                float d = scorer_(qi, vecX(nb), d_);
+	                float d = score_build_(qi, vecX(nb), d_);
 
 	                if (d < cur_dist) {
 	                    cur_dist = d;
@@ -1322,7 +1279,7 @@ private:
 	        ws.candlist.clear();
 	        ws.cids.clear();
 
-	        cur_dist = scorer_(qi, vecX(ep), d_);
+	        cur_dist = score_build_(qi, vecX(ep), d_);
 
 	        ws.mark_visited(ep);
 
@@ -1356,7 +1313,7 @@ private:
 
 	                ws.mark_visited(nb);
 
-	                float d_nb = scorer_(qi, vecX(nb), d_);
+	                float d_nb = score_build_(qi, vecX(nb), d_);
 
 	                if (
 	                    ws.best_heap.size() < (size_t)P_.ef_construction ||
@@ -1693,7 +1650,7 @@ private:
 		for (uint32_t cid : candidates) {
 			if (cid == query_id) continue;
 			if (is_deleted(cid)) continue;
-			const float dq = scorer_(vecX(cid), qv, d_);
+			const float dq = score_build_(vecX(cid), qv, d_);
 			scored.push_back({dq, cid});
 		}
 
@@ -1707,7 +1664,7 @@ private:
 
 			bool good = true;
 			for (uint32_t sid : selected) {
-				const float dc_s = scorer_(cv, vecX(sid), d_);
+				const float dc_s = score_build_(cv, vecX(sid), d_);
 				if (dc_s < dq_c) { good = false; break; }
 			}
 
@@ -1728,6 +1685,46 @@ private:
 
 	l2func_t scorer_ = nullptr;
 	l2func_t scorer_search_ = nullptr;
+	ScorerConfigs scorer_cfgs_;
+	const void* scorer_ctx_ = nullptr;
+	const void* scorer_search_ctx_ = nullptr;
+
+	inline float score_build_(const float* a, const float* b, std::size_t d) const noexcept {
+		return scorer_(a, b, d, scorer_ctx_);
+	}
+	inline float score_search_(const float* a, const float* b, std::size_t d) const noexcept {
+		return scorer_search_(a, b, d, scorer_search_ctx_);
+	}
+
+	// Picks the build and search scorers. A search-only index (opened from a
+	// saved file) scores with the search config for both.
+	void set_scorers_(const std::string& dist_func, bool search_only, const ScorerConfigs* cfgs) {
+		if (cfgs) scorer_cfgs_ = *cfgs;
+		ops::prepare_lexical_config(scorer_cfgs_.lexical_build);
+		ops::prepare_lexical_config(scorer_cfgs_.lexical_search);
+		scorer_ctx_ = nullptr;
+		scorer_search_ctx_ = nullptr;
+
+		if (dist_func == "l2") {
+			scorer_ = scorer_search_ = &plain_scorer<ops::l2_sqr>;
+		} else if (dist_func == "cosine_distance") {
+			scorer_ = scorer_search_ = &plain_scorer<ops::cosine_distance>;
+		} else if (dist_func == "dot_product_distance") {
+			scorer_ = scorer_search_ = &plain_scorer<ops::dot_product_distance>;
+		} else if (dist_func == "lexical") {
+			scorer_search_ = &ops::lexical_distance_search_ctx;
+			scorer_search_ctx_ = &scorer_cfgs_.lexical_search;
+			scorer_ = search_only ? scorer_search_ : &ops::lexical_distance_build_ctx;
+			scorer_ctx_ = search_only ? scorer_search_ctx_ : &scorer_cfgs_.lexical_build;
+		} else if (dist_func == "autocomplete") {
+			scorer_search_ = &ops::autocomplete_distance_search_ctx;
+			scorer_search_ctx_ = &scorer_cfgs_.autocomplete_search;
+			scorer_ = search_only ? scorer_search_ : &ops::autocomplete_distance_build_ctx;
+			scorer_ctx_ = search_only ? scorer_search_ctx_ : &scorer_cfgs_.autocomplete_build;
+		} else {
+			throw std::runtime_error("invalid distance function name.");
+		}
+	}
 
 
 	mutable std::vector<uint32_t> visited_tag_;
