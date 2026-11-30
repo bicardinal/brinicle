@@ -753,8 +753,11 @@ public:
 		std::vector<Pair> cand_heap;     // min-heap by distance
 		std::vector<Pair> best_heap;     // max-heap by distance
 
+		// The workspace is thread_local, so one thread shares it across every
+		// Index it queries (main/delta segments, shards). Grow only: resizing on
+		// every size change rewrote the whole array on each segment query.
 		void ensure_size(std::size_t n) {
-			if (visited.size() != n) {
+			if (visited.size() < n) {
 				visited.assign(n, 0);
 				tag = 1;
 			}
@@ -1271,10 +1274,15 @@ private:
 	    int local_entry;
 	    int local_max_level;
 
-	    {
-	        std::lock_guard<std::mutex> lock(entry_mutex_);
-	        local_entry = entry_point_;
-	        local_max_level = max_level_;
+	    // A node that raises the max level keeps the lock for its whole insert,
+	    // so two such nodes are never in flight together. Otherwise the one that
+	    // loses the publish keeps no links on its levels above the max level it
+	    // read, and stays unreachable there.
+	    std::unique_lock<std::mutex> entry_lock(entry_mutex_);
+	    local_entry = entry_point_;
+	    local_max_level = max_level_;
+	    if (clevel <= local_max_level) {
+	        entry_lock.unlock();
 	    }
 
 	    if (local_entry < 0) {
@@ -1417,12 +1425,9 @@ private:
 
 	    // Publish as new entry point only after links exist.
 	    if (clevel > local_max_level) {
-	        std::lock_guard<std::mutex> lock(entry_mutex_);
-
-	        if (clevel > max_level_) {
-	            entry_point_ = static_cast<int>(i);
-	            max_level_ = clevel;
-	        }
+	        // entry_lock is still held here.
+	        entry_point_ = static_cast<int>(i);
+	        max_level_ = clevel;
 	    }
 	}
 
