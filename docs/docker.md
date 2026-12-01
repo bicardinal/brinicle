@@ -34,6 +34,16 @@ c.ingest("docs", ["1000"], np.random.randn(384), mode="upsert")
 c.delete_items("docs", ["3", "4"])
 ```
 
+For lower search latency, create the index with `quantization="sq8"` and
+search with `compress_search=True` (l2 only; see
+[Compressed Search](vector_engine.md#compressed-search)):
+
+```python
+c.create_index("fast", dim=384, quantization="sq8")
+c.ingest("fast", [str(i) for i in range(1000)], X, mode="build")
+print(c.search("fast", X[0], k=10, compress_search=True))
+```
+
 `Client` uses only the standard library and numpy. Use one `Client` per thread.
 
 `ingest`, `rebuild_compact` and `optimize_graph` return when the build is done

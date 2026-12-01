@@ -56,7 +56,7 @@ docker pull ghcr.io/bicardinal/brinicle:latest
 docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 ghcr.io/bicardinal/brinicle:latest
 ```
 
-`:latest` is the newest release; in production, pin a version (e.g. `ghcr.io/bicardinal/brinicle:0.1.4`). The image needs an x86-64 CPU with AVX2.
+`:latest` is the newest release; in production, pin a version (e.g. `ghcr.io/bicardinal/brinicle:0.1.5`). The image needs an x86-64 CPU with AVX2.
 
 From Python, use the bundled client (`pip install brinicle`):
 
@@ -165,6 +165,7 @@ All engines support the same operational model:
 * Alpha-controlled item search: lexical-only, semantic-only, or hybrid
 * Autocomplete and query suggestion search through `AutocompleteEngine`
 * Insert, upsert, delete, compact rebuild, and graph optimization
+* Optional 8-bit compressed search (`quantization="sq8"` + `compress_search=True`) with exact rescoring
 * Simple Python API backed by a C++ search core
 
 ---
@@ -406,6 +407,40 @@ engine = brinicle.VectorEngine(
 | `ef_search`       | Query-time search width                           |
 | `build_n_threads` | Build n threads, higher, faster build             |
 | `delta_ratio`     | Delta segment ratio before rebuild is recommended |
+| `quantization`    | `"sq8"` stores compressed vectors for `compress_search` (l2 only) |
+
+### Compressed search
+
+Create the index with `quantization="sq8"` and brinicle stores an 8-bit copy of
+every vector (one byte per dimension) in the index file, next to the float
+vectors. A search with `compress_search=True` walks the graph on the 8-bit
+copy, which reads a quarter of the memory per visited node, then rescores the
+best candidates with the float vectors, so returned distances are exact.
+
+```python
+engine = brinicle.VectorEngine("vector_index", dim=128, quantization="sq8")
+engine.init("build")
+for i, v in enumerate(X):
+    engine.ingest(str(i), v)
+engine.finalize()
+
+ids = engine.search(q, k=10, efs=64, compress_search=True)  # compressed
+ids = engine.search(q, k=10, efs=64)                        # float, same index
+```
+
+On SIFT-1M (single thread, `efs=64`) a compressed search takes 43 µs instead of
+57 µs, with recall 0.9699 vs 0.9701; on Fashion-MNIST (784 dims) 62 µs instead
+of 120 µs at the same recall. How much recall moves depends on your data, so
+compare both on a sample of your queries.
+
+* `l2` only; other `dist_func` values are rejected when the index is created.
+* The index file grows by about `n x dim` bytes (128 MB for 1M x 128).
+* `quantization` is fixed when the index is created and kept through inserts,
+  merges, `rebuild_compact` and `optimize_graph`. Reopening reads it from the
+  index, so it does not need to be passed again.
+* `compress_search=True` on an index created without `quantization` raises an error.
+
+Details: [docs/vector_engine.md](docs/vector_engine.md#compressed-search).
 
 
 ## Item search

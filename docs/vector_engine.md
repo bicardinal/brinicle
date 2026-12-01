@@ -482,9 +482,18 @@ ids = engine.search(q, k=10, efs=64, compress_search=True)
 ids = engine.search(q, k=10, efs=64)  # float search on the same index
 ```
 
-Measured single-threaded at `efs=64` (SIFT-1M dim 128 / Fashion-MNIST dim 784):
-about 30% / 48% lower latency than the float search, with recall within
-0.001 of it. Your data decides how much recall changes: measure it.
+Measured single-threaded at `efs=64`:
+
+| Dataset | Float search | `compress_search=True` | recall@10 (float / compressed) |
+| --- | --- | --- | --- |
+| SIFT-1M (dim 128) | 57 µs | 43 µs | 0.9701 / 0.9699 |
+| Fashion-MNIST (dim 784) | 120 µs | 62 µs | 0.9977 / 0.9977 |
+
+The gain grows with the dimension, since the float vectors are what a search
+mostly waits on. Your data decides how much recall changes: compare both on a
+sample of your queries before switching.
+
+`compress_search` is chosen per search, so one index serves both kinds.
 
 - Only `dist_func="l2"`. Any other metric is rejected when the index is created.
 - The index file grows by about `n * dim` bytes (128 MB for 1M x 128).
