@@ -11,7 +11,7 @@ docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 ghcr.io/bic
 ```
 
 Released images are published to `ghcr.io/bicardinal/brinicle` as `:<version>`
-and `:latest`, from the first release after 0.1.3 on. To build from source
+and `:latest`, from 0.1.4 on. To build from source
 instead: `docker build -t brinicle .` (or `docker compose up -d`). (`--stop-timeout`: see [Shutdown](#shutdown-and-crashes).)
 
 ## Python client
