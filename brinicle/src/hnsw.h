@@ -506,6 +506,7 @@ public:
 			if (!in_range(hdr->deleted_offset, bytes)) throw std::runtime_error("mmap index: deleted flags out of range");
 
 			deleted_mmap_ = mmap_region_.data + hdr->deleted_offset;
+			any_deleted_ = std::any_of(deleted_mmap_, deleted_mmap_ + n_, [](uint8_t b) { return b != 0; });
 		} else {
 			deleted_mmap_ = nullptr;
 		}
@@ -597,14 +598,46 @@ public:
 	}
 
 	std::vector<Pair> query(const float* q_in, int topk, int efs) {
-		thread_local QueryWorkspace ws;
-		topk = (topk > 0 ? (uint32_t)topk : 0);
-		const uint32_t ef = std::max<uint32_t>(efs, topk);
+		const uint32_t k = (topk > 0 ? (uint32_t)topk : 0);
+		const uint32_t ef = std::max<uint32_t>(efs, k);
+		const bool del = any_deleted_;
+		if (scorer_search_ == &plain_scorer<ops::l2_sqr>) {
+			const L2Dist dist{};
+			return del ? query_impl<true>(q_in, k, ef, dist) : query_impl<false>(q_in, k, ef, dist);
+		}
+		const GenericDist dist{scorer_search_, scorer_search_ctx_};
+		return del ? query_impl<true>(q_in, k, ef, dist) : query_impl<false>(q_in, k, ef, dist);
+	}
+
+	// Distance functors for query_impl. L2Dist calls ops::l2_sqr directly so
+	// it inlines (same arithmetic as plain_scorer<ops::l2_sqr>, so identical
+	// results); every other scorer goes through the function pointer + ctx.
+	struct L2Dist {
+		inline float operator()(const float* a, const float* b, std::size_t d) const noexcept {
+			return ops::l2_sqr(a, b, d);
+		}
+	};
+	struct GenericDist {
+		l2func_t f;
+		const void* ctx;
+		inline float operator()(const float* a, const float* b, std::size_t d) const noexcept {
+			return f(a, b, d, ctx);
+		}
+	};
+
+	// kDel = the index may hold deleted nodes. Without deletions is_deleted()
+	// is false for every valid id, so the tombstone lookups (a random read of
+	// deleted_mmap_ per accepted neighbour) are skipped.
+	template <bool kDel, class Dist>
+	std::vector<Pair> query_impl(const float* q_in, const uint32_t topk, const uint32_t ef, const Dist dist) {
+		QueryWorkspace& ws = query_workspace();
 		ws.ensure_size(n_);
 		ws.next_tag();
 		ws.prepare_heaps(ef);
+		auto dead = [this](uint32_t id) noexcept { return kDel ? is_deleted(id) : (id >= n_); };
+
 		uint32_t ep = entry_point_;
-		float cur_dist = score_search_(q_in, vec0(ep), d_); // the order of feeding is really important for lexical case
+		float cur_dist = dist(q_in, vec0(ep), d_); // the order of feeding is really important for lexical case
 
 		for (int l = max_level_; l > 0; --l) {
 			bool changed = true;
@@ -617,7 +650,7 @@ public:
 						GHNSW_PREFETCH(vec0(*(p + 4)));
 					}
 					const uint32_t nb = *p;
-					float d_nb = score_search_(q_in, vec0(nb), d_);
+					float d_nb = dist(q_in, vec0(nb), d_);
 					if (d_nb < cur_dist) {
 						cur_dist = d_nb;
 						ep = nb;
@@ -634,12 +667,15 @@ public:
 		ws.best_heap.push_back({cur_dist, ep});
 		std::push_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
 
-		if (!is_deleted(ep)) {
+		if (!dead(ep)) {
 			++alive_in_best;
 		}
 
 		ws.mark_visited(ep);
 		float worst_best = cur_dist;
+		const std::size_t dl = l0_.d;
+		uint8_t* const vis = ws.visited.data();
+		const uint8_t tag = ws.tag;
 
 		while (!ws.cand_heap.empty()) {
 			if (alive_in_best >= topk && ws.best_heap.size() >= ef && ws.cand_heap.front().first > worst_best) break;
@@ -654,28 +690,28 @@ public:
 				GHNSW_PREFETCH(beg);
 				if (beg + 16 < end) GHNSW_PREFETCH(beg + 16);
 				const uint32_t nb0 = *beg;
-				GHNSW_PREFETCH(ws.visited.data() + nb0);
+				GHNSW_PREFETCH(vis + nb0);
 				GHNSW_PREFETCH(vec0(nb0));
 			}
 
 			for (const uint32_t* p = beg; p != end; ++p) {
 				if (p + 1 < end) {
 					const uint32_t nb_next = *(p + 1);
-					GHNSW_PREFETCH(ws.visited.data() + nb_next);
+					GHNSW_PREFETCH(vis + nb_next);
 					GHNSW_PREFETCH(vec0(nb_next));
 				}
 
 				const uint32_t nb = *p;
-				if (ws.is_visited(nb)) continue;
-				ws.mark_visited(nb);
+				if (vis[nb] == tag) continue;
+				vis[nb] = tag;
 
-				const float d_nb = score_search_(q_in, vec0(nb), l0_.d);
+				const float d_nb = dist(q_in, vec0(nb), dl);
 
 				if (ws.best_heap.size() < ef || d_nb < worst_best) {
 					ws.cand_heap.push_back({d_nb, nb});
 					std::push_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
 
-					const bool nb_dead = is_deleted(nb);
+					const bool nb_dead = dead(nb);
 
 					if (!nb_dead || (alive_in_best >= topk)) {
 						ws.best_heap.push_back({d_nb, nb});
@@ -687,13 +723,12 @@ public:
 							std::pop_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
 							Pair removed = ws.best_heap.back();
 							ws.best_heap.pop_back();
-							if (!is_deleted(removed.second)) {
+							if (!dead(removed.second)) {
 								if (alive_in_best > 0) {
 									--alive_in_best;
 								}
 							}
 						}
-						// worst_best = ws.best_heap.front().first;
 						worst_best = ws.best_heap.empty() ? std::numeric_limits<float>::infinity() : ws.best_heap.front().first;
 					}
 
@@ -740,6 +775,13 @@ public:
 		}
 	};
 
+	// One workspace per thread, shared by every Index and every query_impl
+	// instantiation the thread runs.
+	static QueryWorkspace& query_workspace() {
+		thread_local QueryWorkspace ws;
+		return ws;
+	}
+
 
 	const Params& params() const { return P_; }
 	int dim() const { return static_cast<int>(d_); }
@@ -784,6 +826,7 @@ public:
 				if (id < deleted_.size()) deleted_[id] = 1;
 			}
 		}
+		any_deleted_ = true;
 
 		num_deletes_since_build_ += newly_deleted;
 		return newly_deleted;
@@ -900,6 +943,12 @@ public:
 	}
 
 	const uint8_t* deleted_mmap_ = nullptr;
+	// True once any node may be deleted. query() takes a path without the
+	// tombstone checks while it is false. Computed when the file is mapped
+	// and set by mark_deleted_by_external_ids_and_persist; deletions made by
+	// another process show up after a reload (the managers reload on a file
+	// stamp change).
+	bool any_deleted_ = false;
 
 	const std::vector<std::string>& external_ids() const noexcept { return external_ids_; }
 	const std::string& external_id(uint32_t internal) const {
