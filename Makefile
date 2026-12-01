@@ -101,8 +101,11 @@ format:
 	isort tests --force-single-line-imports
 	black tests
 
+# A host-built extension (build.sh, -march=native) would be packaged into the
+# wheels along with the brinicle/ directory, so it is removed first.
 pybuild:
 # 	export CIBW_ENVIRONMENT='PIP_NO_INDEX=1 PIP_FIND_LINKS=/project/local_wheels'
+	rm -f brinicle/_brinicle*.so
 	cibuildwheel --platform linux
 
 upload-pypi:
