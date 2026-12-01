@@ -6,7 +6,8 @@
 // train/test are row-major float32, gt is int32 [nq x 100] (ann-benchmarks
 // neighbors). search prints recall@k, mean/p50/p99 latency and a checksum of
 // the sorted top-k ids, so an optimisation can be checked to return exactly
-// the same results as before.
+// the same results as before. The checksum hashes external ids sorted by
+// (distance, external id), so relabelled indexes compare equal.
 
 #include "../brinicle/src/hnsw.h"
 
@@ -76,6 +77,18 @@ static int cmd_search(int argc, char** argv) {
 	const int reps = argc > 7 ? std::stoi(argv[7]) : 3;
 
 	ghnsw::Index idx(idx_path, 64, "l2");
+	// BENCH_SQ8=<rerank> switches to the opt-in SQ8 traversal (0 = rerank all ef)
+	const char* sq8 = std::getenv("BENCH_SQ8");
+	const int sq8_rerank = sq8 ? std::atoi(sq8) : -1;
+	if (sq8) {
+		auto ts = clk::now();
+		if (!idx.enable_sq8_traversal()) { std::fprintf(stderr, "sq8 unavailable\n"); return 1; }
+		std::printf("sq8 traversal enabled in %.2fs, rerank=%d\n",
+			std::chrono::duration<double>(clk::now() - ts).count(), sq8_rerank);
+	}
+	auto run_query = [&](const float* q, int kk, int ef) {
+		return sq8 ? idx.query_sq8(q, kk, ef, sq8_rerank) : idx.query(q, kk, ef);
+	};
 	const size_t dim = (size_t)idx.dim();
 	size_t nq = Q.size() / dim;
 	if (argc > 8) nq = std::min(nq, (size_t)std::stoul(argv[8]));
@@ -85,9 +98,21 @@ static int cmd_search(int argc, char** argv) {
 		idx.size(), dim, idx.max_level(), nq, k, reps);
 
 	// warm the page cache / TLB once
-	for (size_t i = 0; i < nq; ++i) idx.query(&Q[i * dim], k, efs.back());
+	for (size_t i = 0; i < nq; ++i) run_query(&Q[i * dim], k, efs.back());
+
+	{	// huge-page coverage of the mapping after warm-up (THP experiments)
+		std::ifstream sm("/proc/self/smaps_rollup");
+		std::string line;
+		while (std::getline(sm, line)) {
+			if (line.rfind("Rss:", 0) == 0 || line.rfind("AnonHugePages:", 0) == 0 ||
+				line.rfind("FilePmdMapped:", 0) == 0 || line.rfind("Private_Clean:", 0) == 0 ||
+				line.rfind("Anonymous:", 0) == 0)
+				std::printf("  smaps %s\n", line.c_str());
+		}
+	}
 
 	std::vector<double> lat(nq);
+	std::vector<ghnsw::Pair> ext;
 	for (int ef : efs) {
 		double best_mean = 1e30, p50 = 0, p99 = 0;
 		size_t hits = 0;
@@ -99,15 +124,19 @@ static int cmd_search(int argc, char** argv) {
 			for (size_t i = 0; i < nq; ++i) {
 				const float* q = &Q[i * dim];
 				auto t0 = clk::now();
-				auto res = idx.query(q, k, ef);
+				auto res = run_query(q, k, ef);
 				auto t1 = clk::now();
 				const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 				lat[i] = us;
 				total += us;
 
-				std::sort(res.begin(), res.end());
-				if ((int)res.size() > k) res.resize(k);
-				for (const auto& p : res) {
+				// Hash and score EXTERNAL ids (the bench builds with id i -> "i"),
+				// so a relabelled index (node reordering) compares to the baseline.
+				ext.clear();
+				for (const auto& p : res) ext.push_back({p.first, (uint32_t)std::stoul(idx.external_id(p.second))});
+				std::sort(ext.begin(), ext.end());
+				if ((int)ext.size() > k) ext.resize(k);
+				for (const auto& p : ext) {
 					checksum = (checksum ^ p.second) * 1099511628211ull;
 					for (int g = 0; g < k; ++g) {
 						if ((int32_t)p.second == GT[i * gt_w + g]) { ++hits; break; }
