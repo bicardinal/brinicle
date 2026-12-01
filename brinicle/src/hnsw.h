@@ -420,6 +420,15 @@ public:
 
 		l0_.owns  = false;
 		l0_.ready = true;
+		{
+			// Bytes of the [deg][links...] region: up to the vector, or to the
+			// end of the node block if the vector came first.
+			const size_t link_end = (l0_.off_vec > l0_.off_links) ? l0_.off_vec : l0_.stride;
+			const size_t link_bytes = link_end > l0_.off_links ? link_end - l0_.off_links : sizeof(uint32_t);
+			l0_link_cap_ = link_bytes / sizeof(uint32_t);
+			link_pf_lines_ = (link_bytes + 63) / 64;
+			vec_pf_lines_ = (l0_.d * sizeof(float) + 63) / 64;
+		}
 
 		if (!hdr->levels_offset || !hdr->upper_base_offset || !hdr->up_deg_offset || !hdr->up_nbr_offset)
 		throw std::runtime_error("mmap index: missing pooled upper-level offsets");
@@ -625,6 +634,29 @@ public:
 		}
 	};
 
+	// Prefetch schedule of the search loop. Every vector to be scored gets its
+	// first cache line prefetched as soon as its id is known; its remaining
+	// lines are prefetched kPfDist vectors ahead of the one being scored.
+	// Measured on SIFT-1M / Fashion-MNIST: prefetching every line of every
+	// neighbour up front issues more misses than the core keeps in flight
+	// (slower, most of all at dim 784), one vector ahead is too short to
+	// hide DRAM latency, and distances 4..8 are equal within noise. These
+	// use prefetcht0 (locality 3): the lines are read within a few hundred
+	// cycles, and prefetching into L2 only (t1/t2) was ~25% slower on SIFT.
+	static constexpr uint32_t kPfDist = 4;
+
+	inline void prefetch_links0(uint32_t id) const noexcept {
+		const char* l = reinterpret_cast<const char*>(l0_.base + (size_t)id * l0_.stride + l0_.off_links);
+		for (size_t j = 0; j < link_pf_lines_; ++j) PREFETCH_R(l + j * 64, 3);
+	}
+	inline void prefetch_vec0_head(uint32_t id) const noexcept {
+		PREFETCH_R(vec0(id), 3);
+	}
+	inline void prefetch_vec0_tail(uint32_t id) const noexcept {
+		const char* v = reinterpret_cast<const char*>(vec0(id));
+		for (size_t j = 1; j < vec_pf_lines_; ++j) PREFETCH_R(v + j * 64, 3);
+	}
+
 	// kDel = the index may hold deleted nodes. Without deletions is_deleted()
 	// is false for every valid id, so the tombstone lookups (a random read of
 	// deleted_mmap_ per accepted neighbour) are skipped.
@@ -634,7 +666,9 @@ public:
 		ws.ensure_size(n_);
 		ws.next_tag();
 		ws.prepare_heaps(ef);
+		ws.ensure_ids(l0_link_cap_);
 		auto dead = [this](uint32_t id) noexcept { return kDel ? is_deleted(id) : (id >= n_); };
+		uint32_t* const ids = ws.ids.data();
 
 		uint32_t ep = entry_point_;
 		float cur_dist = dist(q_in, vec0(ep), d_); // the order of feeding is really important for lexical case
@@ -644,12 +678,12 @@ public:
 			while (changed) {
 				changed = false;
 				auto [beg, end] = fetch_neighbors(l, ep);
-				const uint32_t* p = beg;
-				for (; p != end; ++p) {
-					if (p + 4 < end) {
-						GHNSW_PREFETCH(vec0(*(p + 4)));
-					}
-					const uint32_t nb = *p;
+				const uint32_t cnt = (uint32_t)(end - beg);
+				for (uint32_t i = 0; i < cnt; ++i) prefetch_vec0_head(beg[i]);
+				for (uint32_t i = 0; i < std::min(cnt, kPfDist); ++i) prefetch_vec0_tail(beg[i]);
+				for (uint32_t i = 0; i < cnt; ++i) {
+					if (i + kPfDist < cnt) prefetch_vec0_tail(beg[i + kPfDist]);
+					const uint32_t nb = beg[i];
 					float d_nb = dist(q_in, vec0(nb), d_);
 					if (d_nb < cur_dist) {
 						cur_dist = d_nb;
@@ -683,33 +717,35 @@ public:
 			std::pop_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
 			const uint32_t cand = ws.cand_heap.back().second;
 			ws.cand_heap.pop_back();
+			// Likely the next node to expand: start loading its links now.
+			if (!ws.cand_heap.empty()) prefetch_links0(ws.cand_heap.front().second);
 
 			auto [beg, end] = neighbors0(cand);
+			if ((size_t)(end - beg) > l0_link_cap_) end = beg + l0_link_cap_;  // corrupt degree: don't overrun ids
 
-			if (beg != end) {
-				GHNSW_PREFETCH(beg);
-				if (beg + 16 < end) GHNSW_PREFETCH(beg + 16);
-				const uint32_t nb0 = *beg;
-				GHNSW_PREFETCH(vis + nb0);
-				GHNSW_PREFETCH(vec0(nb0));
-			}
-
+			// Gather the unvisited neighbours (marking them, exactly as the
+			// one-pass loop did) and start their loads, then score them in the
+			// original order.
+			uint32_t cnt = 0;
 			for (const uint32_t* p = beg; p != end; ++p) {
-				if (p + 1 < end) {
-					const uint32_t nb_next = *(p + 1);
-					GHNSW_PREFETCH(vis + nb_next);
-					GHNSW_PREFETCH(vec0(nb_next));
-				}
-
 				const uint32_t nb = *p;
 				if (vis[nb] == tag) continue;
 				vis[nb] = tag;
+				ids[cnt++] = nb;
+				prefetch_vec0_head(nb);
+			}
+			for (uint32_t i = 0; i < std::min(cnt, kPfDist); ++i) prefetch_vec0_tail(ids[i]);
 
+			for (uint32_t i = 0; i < cnt; ++i) {
+				if (i + kPfDist < cnt) prefetch_vec0_tail(ids[i + kPfDist]);
+				const uint32_t nb = ids[i];
 				const float d_nb = dist(q_in, vec0(nb), dl);
 
 				if (ws.best_heap.size() < ef || d_nb < worst_best) {
 					ws.cand_heap.push_back({d_nb, nb});
 					std::push_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
+					// Close candidates get expanded soon; fetch their links.
+					prefetch_links0(nb);
 
 					const bool nb_dead = dead(nb);
 
@@ -746,6 +782,7 @@ public:
 
 		std::vector<Pair> cand_heap;     // min-heap by distance
 		std::vector<Pair> best_heap;     // max-heap by distance
+		std::vector<uint32_t> ids;       // unvisited neighbours of one node
 
 		// The workspace is thread_local, so one thread shares it across every
 		// Index it queries (main/delta segments, shards). Grow only: resizing on
@@ -772,6 +809,10 @@ public:
 			best_heap.clear();
 			if (cand_heap.capacity() < ef) cand_heap.reserve(ef);
 			if (best_heap.capacity() < ef + 1) best_heap.reserve(ef + 1);
+		}
+
+		inline void ensure_ids(std::size_t m) {
+			if (ids.size() < m) ids.resize(m);
 		}
 	};
 
@@ -949,6 +990,9 @@ public:
 	// another process show up after a reload (the managers reload on a file
 	// stamp change).
 	bool any_deleted_ = false;
+	size_t l0_link_cap_ = 0;   // uint32 slots in an L0 links region
+	size_t vec_pf_lines_ = 0;  // cache lines per L0 vector
+	size_t link_pf_lines_ = 0; // cache lines per L0 links region
 
 	const std::vector<std::string>& external_ids() const noexcept { return external_ids_; }
 	const std::string& external_id(uint32_t internal) const {
