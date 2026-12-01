@@ -101,6 +101,9 @@ struct Params {
 	int k_base = 2;
 	uint32_t build_n_threads = 1;
 	std::string save_path = "index.ghnsw";
+	// Compressed copy of the vectors stored in the index file, used by
+	// compressed search: "" (none) or "sq8" (8-bit scalar, l2 only).
+	std::string quantization;
 };
 
 struct LexicalConfig {
@@ -245,7 +248,6 @@ struct MMapRW {
 	void close() noexcept {
 		if (data && size) {
 			::msync(data, size, MS_SYNC);
-			::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 			::madvise(data, size, MADV_DONTNEED);
 			::munmap(data, size);
 			// malloc_trim(0);
@@ -254,6 +256,12 @@ struct MMapRW {
 		size = 0;
 		if (fd >= 0) {
 			::fsync(fd);
+			// Drop the written pages from the page cache. Only after munmap:
+			// the kernel keeps pages that are still mapped. Besides freeing
+			// memory, this lets the reader fault the file back in as large
+			// folios, which MMapRegion maps with 2 MB pages (the written
+			// copy stays in 4 KB pages until evicted).
+			::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 			::close(fd);
 		}
 		fd = -1;
@@ -363,6 +371,8 @@ public:
 		if (n_ == 0 || d_ == 0) throw std::runtime_error("fit: empty dataset");
 
 		set_scorers_(dist_func, /*search_only=*/false, scorer_cfgs);
+		if (quant_method_id(P_.quantization) == kQuantSQ8 && dist_func != "l2")
+			throw std::runtime_error("quantization 'sq8' supports dist_func 'l2' only");
 
 		external_ids_ = external_ids;
 		if (external_ids_.size() != n_) {
@@ -556,6 +566,8 @@ public:
 			deleted_mmap_ = nullptr;
 		}
 
+		map_quant_block_(hdr);
+
 	}
 
 	void fit() {
@@ -642,16 +654,24 @@ public:
 
 	}
 
+	// Search entry point for the managers: compressed (sq8 codes + exact
+	// rerank) or the float search.
+	std::vector<Pair> search(const float* q_in, int topk, int efs, bool compressed) {
+		return compressed ? query_compressed(q_in, topk, efs) : query(q_in, topk, efs);
+	}
+
 	std::vector<Pair> query(const float* q_in, int topk, int efs) {
 		const uint32_t k = (topk > 0 ? (uint32_t)topk : 0);
 		const uint32_t ef = std::max<uint32_t>(efs, k);
 		const bool del = any_deleted_;
 		if (scorer_search_ == &plain_scorer<ops::l2_sqr>) {
 			const L2Dist dist{};
-			return del ? query_impl<true>(q_in, k, ef, dist) : query_impl<false>(q_in, k, ef, dist);
+			const FloatL0<L2Dist> l0s{this, q_in, dist};
+			return del ? query_impl<true>(q_in, k, ef, dist, l0s) : query_impl<false>(q_in, k, ef, dist, l0s);
 		}
 		const GenericDist dist{scorer_search_, scorer_search_ctx_};
-		return del ? query_impl<true>(q_in, k, ef, dist) : query_impl<false>(q_in, k, ef, dist);
+		const FloatL0<GenericDist> l0s{this, q_in, dist};
+		return del ? query_impl<true>(q_in, k, ef, dist, l0s) : query_impl<false>(q_in, k, ef, dist, l0s);
 	}
 
 	// Distance functors for query_impl. L2Dist calls ops::l2_sqr directly so
@@ -696,8 +716,19 @@ public:
 	// kDel = the index may hold deleted nodes. Without deletions is_deleted()
 	// is false for every valid id, so the tombstone lookups (a random read of
 	// deleted_mmap_ per accepted neighbour) are skipped.
-	template <bool kDel, class Dist>
-	std::vector<Pair> query_impl(const float* q_in, const uint32_t topk, const uint32_t ef, const Dist dist) {
+	// How layer 0 of query_impl scores and prefetches a node: the float
+	// vectors (FloatL0) or the sq8 codes (SQ8L0, compressed search).
+	template <class Dist>
+	struct FloatL0 {
+		static constexpr bool kRescoreEntry = false;
+		const Index* ix; const float* q; Dist dist;
+		inline float operator()(uint32_t id) const noexcept { return dist(q, ix->vec0(id), ix->l0_.d); }
+		inline void head(uint32_t id) const noexcept { ix->prefetch_vec0_head(id); }
+		inline void tail(uint32_t id) const noexcept { ix->prefetch_vec0_tail(id); }
+	};
+
+	template <bool kDel, class Dist, class L0>
+	std::vector<Pair> query_impl(const float* q_in, const uint32_t topk, const uint32_t ef, const Dist dist, const L0& l0s) {
 		QueryWorkspace& ws = query_workspace();
 		ws.ensure_size(n_);
 		ws.next_tag();
@@ -729,6 +760,8 @@ public:
 				}
 			}
 		}
+		// Layer 0 may score on a different representation (compressed codes).
+		if (L0::kRescoreEntry) cur_dist = l0s(ep);
 		uint32_t alive_in_best = 0;
 
 		ws.cand_heap.push_back({cur_dist, ep});
@@ -743,7 +776,6 @@ public:
 
 		ws.mark_visited(ep);
 		float worst_best = cur_dist;
-		const std::size_t dl = l0_.d;
 		uint8_t* const vis = ws.visited.data();
 		const uint8_t tag = ws.tag;
 
@@ -768,14 +800,14 @@ public:
 				if (vis[nb] == tag) continue;
 				vis[nb] = tag;
 				ids[cnt++] = nb;
-				prefetch_vec0_head(nb);
+				l0s.head(nb);
 			}
-			for (uint32_t i = 0; i < std::min(cnt, kPfDist); ++i) prefetch_vec0_tail(ids[i]);
+			for (uint32_t i = 0; i < std::min(cnt, kPfDist); ++i) l0s.tail(ids[i]);
 
 			for (uint32_t i = 0; i < cnt; ++i) {
-				if (i + kPfDist < cnt) prefetch_vec0_tail(ids[i + kPfDist]);
+				if (i + kPfDist < cnt) l0s.tail(ids[i + kPfDist]);
 				const uint32_t nb = ids[i];
-				const float d_nb = dist(q_in, vec0(nb), dl);
+				const float d_nb = l0s(nb);
 
 				if (ws.best_heap.size() < ef || d_nb < worst_best) {
 					ws.cand_heap.push_back({d_nb, nb});
@@ -810,71 +842,71 @@ public:
 		return ws.best_heap;
 	}
 
-	// ---- Opt-in experiment: SQ8 traversal + exact rerank -------------------
+	// ---- Compressed search (quantization = "sq8") ---------------------------
 	//
-	// enable_sq8_traversal() builds, at load time and in anonymous memory, a
-	// per-dimension 8-bit scalar-quantised copy of every L0 vector (d bytes per
-	// node instead of 4d). query_sq8() walks the L0 graph scoring neighbours
-	// on the codes (2 cache lines per SIFT node instead of 8) and then rescores
-	// the final ef candidates with the exact float vectors. Results differ from
-	// query(): recall is traded for latency, so this is never the default.
-	// Only the "l2" metric is supported. The file format is unchanged.
-	// Memory: n * align_up(d, 64) bytes extra (128 MB for SIFT-1M).
-	bool enable_sq8_traversal() {
-		if (!l0_.ready || scorer_search_ != &plain_scorer<ops::l2_sqr>) return false;
-		const size_t d = d_;
-		sq_stride_ = align_up(d, 64);
-		std::vector<float> lo(d, std::numeric_limits<float>::infinity()), hi(d, -std::numeric_limits<float>::infinity());
-		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
-			const float* v = vec0(i);
-			for (size_t j = 0; j < d; ++j) { lo[j] = std::min(lo[j], v[j]); hi[j] = std::max(hi[j], v[j]); }
-		}
-		sq_min_.assign(d, 0.f); sq_scale_.assign(d, 1.f);
-		for (size_t j = 0; j < d; ++j) {
-			sq_min_[j] = lo[j];
-			sq_scale_[j] = hi[j] > lo[j] ? (hi[j] - lo[j]) / 255.f : 1.f;
-		}
-		// The per-node term sum_j w_j c_j^2 lives in the code block's padding
-		// when there is room (d % 64 <= 60), else in a side array.
-		sq_norm_inline_ = sq_stride_ - d >= sizeof(float);
-		if (!sq_norm_inline_) sq_norm_.assign(n_, 0.f);
-		sq_codes_.reset(new AnonHuge(n_ * sq_stride_));
-		uint8_t* c = sq_codes_->data;
-		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
-			const float* v = vec0(i);
-			uint8_t* out = c + (size_t)i * sq_stride_;
-			double nrm = 0;
-			for (size_t j = 0; j < d; ++j) {
-				float t = std::nearbyint((v[j] - sq_min_[j]) / sq_scale_[j]);
-				out[j] = (uint8_t)std::min(255.f, std::max(0.f, t));
-				nrm += (double)sq_scale_[j] * sq_scale_[j] * out[j] * out[j];
-			}
-			const float nf = (float)nrm;
-			if (sq_norm_inline_) std::memcpy(out + d, &nf, sizeof(float));
-			else sq_norm_[i] = nf;
-		}
-		// int16 query weights |t| <= T: the whole dot product (at most
-		// d * 255 * T) must fit in int32. T = 32767 up to d = 257, 8772 at d = 960.
-		sq_qmax_ = (int)std::max(1.0, std::min(32767.0, std::floor(2147483647.0 / (255.0 * (double)d))));
-		return true;
+	// An index built with quantization "sq8" stores, next to the float
+	// vectors, a per-dimension 8-bit scalar-quantised code for every vector (d
+	// bytes per node instead of 4d) plus the per-dimension min/scale. The block
+	// is memory-mapped with the rest of the file. query_compressed() walks the
+	// L0 graph scoring neighbours on the codes (2 cache lines per SIFT node
+	// instead of 8) and rescores the final ef candidates with the exact float
+	// vectors, so returned distances are exact; only which candidates are found
+	// can differ from query(). l2 only.
+	//
+	// File: DiskHeader.reserved[0] = method (1 = sq8), reserved[1] = offset of
+	// the block, reserved[2] = its size. Older readers ignore reserved, so the
+	// format version is unchanged and files without the block load as before.
+	static constexpr uint64_t kQuantSQ8 = 1;
+	struct SQ8BlockHeader {
+		uint32_t dim;
+		uint32_t norm_inline;   // 1: per-node term stored in the code padding
+		uint64_t stride;        // bytes per node code
+		uint64_t params_off;    // float min[dim], scale[dim]   (from block start)
+		uint64_t codes_off;     // n * stride                   (from block start)
+		uint64_t norms_off;     // n floats if !norm_inline     (from block start)
+	};
+
+	static uint64_t quant_method_id(const std::string& name) {
+		if (name.empty() || name == "none") return 0;
+		if (name == "sq8") return kQuantSQ8;
+		throw std::runtime_error("unknown quantization method: '" + name + "' (supported: sq8)");
 	}
 
-	// rerank: how many of the best quantised candidates get an exact float
-	// distance (0 = all ef of them).
-	std::vector<Pair> query_sq8(const float* q_in, int topk, int efs, int rerank = 0) {
-		if (!sq_codes_) return query(q_in, topk, efs);
-		thread_local QueryWorkspace ws;
-		thread_local std::vector<int16_t> qt;
-		topk = (topk > 0 ? (uint32_t)topk : 0);
-		const uint32_t ef = std::max<uint32_t>(efs, topk);
-		ws.ensure_size(n_);
-		ws.next_tag();
-		ws.prepare_heaps(ef);
+	bool has_compressed() const noexcept { return sq_codes_ != nullptr; }
+
+	struct SQ8L0 {
+		static constexpr bool kRescoreEntry = true;
+		const uint8_t* codes; size_t stride; size_t d; size_t lines;
+		const int16_t* qt; float qc; float two_alpha;
+		const float* norms;  // null: stored inline after the code
+		inline const uint8_t* code(uint32_t id) const noexcept { return codes + (size_t)id * stride; }
+		inline float operator()(uint32_t id) const noexcept {
+			const uint8_t* c = code(id);
+			float nrm;
+			if (!norms) std::memcpy(&nrm, c + d, sizeof(float));
+			else nrm = norms[id];
+			return qc + nrm - two_alpha * (float)sq8_dot(qt, c, d);
+		}
+		inline void head(uint32_t id) const noexcept { PREFETCH_R(code(id), 3); }
+		inline void tail(uint32_t id) const noexcept {
+			const char* c = reinterpret_cast<const char*>(code(id));
+			for (size_t j = 1; j < lines; ++j) PREFETCH_R(c + j * 64, 3);
+		}
+	};
+
+	// Compressed search: same search as query() (upper layers on the float
+	// vectors), layer 0 on the sq8 codes, then the best `rerank` candidates
+	// (0 = all ef) get their exact float distance.
+	std::vector<Pair> query_compressed(const float* q_in, int topk, int efs, int rerank = 0) {
+		if (!sq_codes_) throw std::runtime_error("compressed search: this index was built without quantization");
+		const uint32_t k = (topk > 0 ? (uint32_t)topk : 0);
+		const uint32_t ef = std::max<uint32_t>(efs, k);
 		const size_t d = d_;
 		// ||q - x||^2 ~= sum_j w_j (qs_j - c_j)^2 with w_j = s_j^2, qs_j = (q_j - min_j)/s_j
 		//            = sum_j w_j qs_j^2 - 2 sum_j (w_j qs_j) c_j + sum_j w_j c_j^2.
 		// The middle term is an integer dot product with w_j qs_j quantised
 		// to int16; the last is stored per node.
+		thread_local std::vector<int16_t> qt;
 		qt.assign(align_up(d, 16), 0);
 		double qconst = 0, vmax = 0;
 		for (size_t j = 0; j < d; ++j) {
@@ -888,85 +920,20 @@ public:
 			const double v = (double)sq_scale_[j] * (q_in[j] - sq_min_[j]);  // w_j * qs_j
 			qt[j] = (int16_t)std::nearbyint(v / alpha);
 		}
-		const float qc = (float)qconst, two_alpha = (float)(2.0 * alpha);
-		const uint8_t* codes = sq_codes_->data;
-		auto code = [&](uint32_t id) { return codes + (size_t)id * sq_stride_; };
-		auto sq8_dist = [&](uint32_t id) {
-			const uint8_t* c = code(id);
-			float nrm;
-			if (sq_norm_inline_) std::memcpy(&nrm, c + d, sizeof(float));
-			else nrm = sq_norm_[id];
-			return qc + nrm - two_alpha * (float)sq8_dot(qt.data(), c, d);
-		};
-
-		uint32_t ep = entry_point_;
-		float cur_dist = score_search_(q_in, vec0(ep), d_);
-		for (int l = max_level_; l > 0; --l) {
-			bool changed = true;
-			while (changed) {
-				changed = false;
-				auto [beg, end] = fetch_neighbors(l, ep);
-				for (const uint32_t* p = beg; p != end; ++p) {
-					float d_nb = score_search_(q_in, vec0(*p), d_);
-					if (d_nb < cur_dist) { cur_dist = d_nb; ep = *p; changed = true; }
-				}
-			}
-		}
-		cur_dist = sq8_dist(ep);
-		uint32_t alive_in_best = 0;
-		ws.cand_heap.push_back({cur_dist, ep});
-		ws.best_heap.push_back({cur_dist, ep});
-		if (!is_deleted(ep)) ++alive_in_best;
-		ws.mark_visited(ep);
-		float worst_best = cur_dist;
-
-		while (!ws.cand_heap.empty()) {
-			if (alive_in_best >= topk && ws.best_heap.size() >= ef && ws.cand_heap.front().first > worst_best) break;
-			std::pop_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
-			const uint32_t cand = ws.cand_heap.back().second;
-			ws.cand_heap.pop_back();
-			auto [beg, end] = neighbors0(cand);
-			if (beg != end) {
-				GHNSW_PREFETCH(ws.visited.data() + *beg);
-				GHNSW_PREFETCH(code(*beg));
-			}
-			for (const uint32_t* p = beg; p != end; ++p) {
-				if (p + 1 < end) {
-					GHNSW_PREFETCH(ws.visited.data() + p[1]);
-					GHNSW_PREFETCH(code(p[1]));
-				}
-				const uint32_t nb = *p;
-				if (ws.is_visited(nb)) continue;
-				ws.mark_visited(nb);
-				const float d_nb = sq8_dist(nb);
-				if (ws.best_heap.size() < ef || d_nb < worst_best) {
-					ws.cand_heap.push_back({d_nb, nb});
-					std::push_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
-					const bool nb_dead = is_deleted(nb);
-					if (!nb_dead || (alive_in_best >= topk)) {
-						ws.best_heap.push_back({d_nb, nb});
-						std::push_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
-						if (!nb_dead) ++alive_in_best;
-						if (ws.best_heap.size() > ef) {
-							std::pop_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
-							Pair removed = ws.best_heap.back();
-							ws.best_heap.pop_back();
-							if (!is_deleted(removed.second) && alive_in_best > 0) --alive_in_best;
-						}
-						worst_best = ws.best_heap.front().first;
-					}
-				}
-			}
-		}
+		const SQ8L0 l0s{sq_codes_, sq_stride_, d, (std::min(sq_stride_, d + 4) + 63) / 64,
+						qt.data(), (float)qconst, (float)(2.0 * alpha),
+						sq_norm_inline_ ? nullptr : sq_norm_};
+		const L2Dist dist{};
+		std::vector<Pair> out = any_deleted_ ? query_impl<true>(q_in, k, ef, dist, l0s)
+											 : query_impl<false>(q_in, k, ef, dist, l0s);
 		// exact rerank
-		std::vector<Pair> out(ws.best_heap.begin(), ws.best_heap.end());
 		if (rerank > 0 && (size_t)rerank < out.size()) {
 			std::nth_element(out.begin(), out.begin() + rerank, out.end());
 			out.resize(rerank);
 		}
 		for (size_t i = 0; i < out.size(); ++i) {
-			if (i + 1 < out.size()) GHNSW_PREFETCH(vec0(out[i + 1].second));
-			out[i].first = score_search_(q_in, vec0(out[i].second), d_);
+			if (i + 1 < out.size()) PREFETCH_R(vec0(out[i + 1].second), 3);
+			out[i].first = ops::l2_sqr(q_in, vec0(out[i].second), d);
 		}
 		return out;
 	}
@@ -998,40 +965,14 @@ public:
 		return s;
 	}
 
-	// 2 MB-aligned anonymous memory with a transparent-huge-page hint.
-	struct AnonHuge {
-		uint8_t* data = nullptr;
-		size_t len = 0;
-		explicit AnonHuge(size_t bytes) {
-			constexpr size_t kHuge = size_t(2) << 20;
-			len = align_up(std::max<size_t>(bytes, 1), kHuge);
-#if defined(__linux__)
-			void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-			if (p == MAP_FAILED) throw std::bad_alloc();
-#if defined(MADV_HUGEPAGE)
-			(void)::madvise(p, len, MADV_HUGEPAGE);
-#endif
-			data = static_cast<uint8_t*>(p);
-#else
-			data = aligned_malloc64(len);
-			if (!data) throw std::bad_alloc();
-#endif
-		}
-		~AnonHuge() {
-#if defined(__linux__)
-			if (data) ::munmap(data, len);
-#else
-			aligned_free64(data);
-#endif
-		}
-		AnonHuge(const AnonHuge&) = delete;
-		AnonHuge& operator=(const AnonHuge&) = delete;
-	};
-	std::unique_ptr<AnonHuge> sq_codes_;
+	// Compressed-search state, pointing into the mapped file (null if none).
+	const uint8_t* sq_codes_ = nullptr;
+	const float* sq_min_ = nullptr;
+	const float* sq_scale_ = nullptr;
+	const float* sq_norm_ = nullptr;
 	size_t sq_stride_ = 0;
 	bool sq_norm_inline_ = false;
 	int sq_qmax_ = 32767;
-	std::vector<float> sq_min_, sq_scale_, sq_norm_;
 
 	struct QueryWorkspace {
 		// One byte per node (1 MB for 1M nodes rather than 4 MB of uint32
@@ -1832,6 +1773,27 @@ private:
 			hdr.extid_data_offset   = 0;
 		}
 
+		// compressed-search block
+		const uint64_t quant = quant_method_id(P_.quantization);
+		SQ8BlockHeader qh{};
+		if (quant == kQuantSQ8) {
+			if (!copy_vectors) throw std::runtime_error("save: sq8 needs the vectors");
+			qh.dim = (uint32_t)d_;
+			qh.stride = align_up(d_ + sizeof(float), 64);
+			qh.norm_inline = (qh.stride - d_ >= sizeof(float)) ? 1u : 0u;
+			qh.params_off = align_up(sizeof(SQ8BlockHeader), 64);
+			qh.codes_off = align_up(qh.params_off + 2 * d_ * sizeof(float), 4096);
+			uint64_t end = qh.codes_off + (uint64_t)n_ * qh.stride;
+			if (!qh.norm_inline) {
+				qh.norms_off = align_up(end, 64);
+				end = qh.norms_off + (uint64_t)n_ * sizeof(float);
+			}
+			hdr.reserved[0] = quant;
+			hdr.reserved[1] = offset;
+			hdr.reserved[2] = end;
+			offset = align_up(offset + (size_t)end, 4096);
+		}
+
 		const size_t total_size = offset;
 
 		MMapRW out;
@@ -1904,8 +1866,77 @@ private:
 				}
 			}
 		}
+
+		if (quant == kQuantSQ8) {
+			uint8_t* blk = base + hdr.reserved[1];
+			std::memcpy(blk, &qh, sizeof(qh));
+			float* qmin = reinterpret_cast<float*>(blk + qh.params_off);
+			float* qscale = qmin + d_;
+			float* norms = qh.norm_inline ? nullptr : reinterpret_cast<float*>(blk + qh.norms_off);
+			encode_sq8_(qmin, qscale, blk + qh.codes_off, qh.stride, qh.norm_inline != 0, norms);
+		}
 		::msync(base, total_size, MS_SYNC);
 		out.close();
+	}
+
+	// Per-dimension min/max over every node (deleted ones too: they are still
+	// traversed), then one byte per value. The per-node term
+	// sum_j scale_j^2 c_j^2 of the distance goes in the code's padding when
+	// there is room, else in norms[n].
+	void encode_sq8_(float* qmin, float* qscale, uint8_t* codes, size_t stride,
+					 bool norm_inline, float* norms) const {
+		const size_t d = d_;
+		std::vector<float> lo(d, std::numeric_limits<float>::infinity());
+		std::vector<float> hi(d, -std::numeric_limits<float>::infinity());
+		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
+			const float* v = vecX(i);
+			for (size_t j = 0; j < d; ++j) { lo[j] = std::min(lo[j], v[j]); hi[j] = std::max(hi[j], v[j]); }
+		}
+		for (size_t j = 0; j < d; ++j) {
+			qmin[j] = lo[j];
+			qscale[j] = hi[j] > lo[j] ? (hi[j] - lo[j]) / 255.f : 1.f;
+		}
+		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
+			const float* v = vecX(i);
+			uint8_t* out = codes + (size_t)i * stride;
+			double nrm = 0;
+			for (size_t j = 0; j < d; ++j) {
+				const float t = std::nearbyint((v[j] - qmin[j]) / qscale[j]);
+				out[j] = (uint8_t)std::min(255.f, std::max(0.f, t));
+				nrm += (double)qscale[j] * qscale[j] * out[j] * out[j];
+			}
+			const float nf = (float)nrm;
+			if (norm_inline) std::memcpy(out + d, &nf, sizeof(float));
+			else norms[i] = nf;
+		}
+	}
+
+	// Points the compressed-search state at the block of a mapped index file.
+	void map_quant_block_(const DiskHeader* hdr) {
+		sq_codes_ = nullptr;
+		if (hdr->reserved[0] == 0) return;
+		if (hdr->reserved[0] != kQuantSQ8)
+			throw std::runtime_error("mmap index: unknown quantization method " + std::to_string(hdr->reserved[0]));
+		const uint64_t off = hdr->reserved[1], bytes = hdr->reserved[2];
+		if (off > mmap_region_.size || bytes > mmap_region_.size - off || bytes < sizeof(SQ8BlockHeader))
+			throw std::runtime_error("mmap index: quantization block out of range");
+		const uint8_t* blk = mmap_region_.data + off;
+		SQ8BlockHeader qh;
+		std::memcpy(&qh, blk, sizeof(qh));
+		const uint64_t codes_end = qh.codes_off + (uint64_t)n_ * qh.stride;
+		if (qh.dim != d_ || qh.stride < d_ || codes_end > bytes ||
+			qh.params_off + 2 * d_ * sizeof(float) > bytes ||
+			(!qh.norm_inline && qh.norms_off + (uint64_t)n_ * sizeof(float) > bytes))
+			throw std::runtime_error("mmap index: bad quantization block");
+		sq_min_ = reinterpret_cast<const float*>(blk + qh.params_off);
+		sq_scale_ = sq_min_ + d_;
+		sq_norm_inline_ = qh.norm_inline != 0;
+		sq_norm_ = sq_norm_inline_ ? nullptr : reinterpret_cast<const float*>(blk + qh.norms_off);
+		sq_stride_ = (size_t)qh.stride;
+		// int16 query weights |t| <= T: the whole dot product (at most
+		// d * 255 * T) must fit in int32. T = 32767 up to d = 257, 8772 at d = 960.
+		sq_qmax_ = (int)std::max(1.0, std::min(32767.0, std::floor(2147483647.0 / (255.0 * (double)d_))));
+		sq_codes_ = blk + qh.codes_off;
 	}
 
 	inline int node_level(uint32_t u) const noexcept {
@@ -1970,6 +2001,7 @@ private:
 			p[deg++] = x;
 			return;
 		}
+
 
 		std::vector<uint32_t> tmp;
 		tmp.reserve((size_t)deg + 1);

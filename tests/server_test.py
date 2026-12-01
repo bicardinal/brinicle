@@ -211,6 +211,33 @@ class ServerTests:
         expect_error(400, self.c._request, "POST", "/indexes/s/search",
                      body=self.Q[:2].tobytes())
 
+    def test_quantization_compress_search(self):
+        info = self.c.create_index("qz", DIM, n_shards=2, quantization="sq8", **PARAMS)
+        assert info["quantization"] == "sq8"
+        self.c.ingest("qz", self.ids, self.X, mode="build")
+        # same results as the in-process engine with the same option
+        e = brinicle.VectorEngine(os.path.join(self.tmp, "qlocal"), DIM, n_shards=2,
+                                  quantization="sq8", **PARAMS)
+        e.init("build")
+        for i, v in zip(self.ids, self.X):
+            e.ingest(i, v)
+        e.finalize()
+        for q in self.Q:
+            remote = self.c.search_with_distance("qz", q, k=10, compress_search=True)
+            mine = e.search_with_distance(q, k=10, compress_search=True)
+            assert [i for i, _ in remote] == [i for i, _ in mine]
+        assert (self.c.search_batch("qz", self.Q, k=5, compress_search=True)
+                == e.search_batch(self.Q, k=5, compress_search=True))
+        e.close()
+        # errors are 400s
+        self.c.create_index("plain", DIM, **PARAMS)
+        self.c.ingest("plain", self.ids[:50], self.X[:50], mode="build")
+        assert self.c.info("plain")["quantization"] is None
+        expect_error(400, self.c.search, "plain", self.Q[0], compress_search=True)
+        expect_error(400, self.c.create_index, "qbad", DIM, quantization="pq99")
+        expect_error(400, self.c.create_index, "qbad", DIM, quantization="sq8",
+                     dist_func="cosine_distance")
+
     def test_restart_and_in_process_access(self):
         self.c.create_index("p", DIM, n_shards=2, **PARAMS)
         self.c.ingest("p", self.ids, self.X, mode="build")

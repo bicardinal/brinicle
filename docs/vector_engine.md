@@ -35,6 +35,7 @@ engine = brinicle.VectorEngine(
     lexical_config=None,
     autocomplete_config=None,
     n_shards=1,
+    quantization="",
 )
 ```
 
@@ -54,6 +55,7 @@ engine = brinicle.VectorEngine(
 | `lexical_config`      | Advanced/internal scoring config used by higher-level engines |
 | `autocomplete_config` | Advanced/internal scoring config used by higher-level engines |
 | `n_shards`            | Number of local shards used when building the index         |
+| `quantization`        | `"sq8"` stores compressed vectors for `compress_search` (see [Compressed Search](#compressed-search)). Fixed when the index is created |
 
 For normal vector search, leave `dist_func`, `lexical_config`, and `autocomplete_config` at their defaults.
 
@@ -228,6 +230,7 @@ Example output:
 | `efs`       | Query-time search width                                       |
 | `threshold` | Maximum accepted distance                                     |
 | `n_jobs`    | Number of shards to search in parallel on multi-shard indexes |
+| `compress_search` | Search on the compressed vectors (index built with `quantization="sq8"`) |
 
 For `n_shards=1`, you can usually ignore `n_jobs`.
 
@@ -439,7 +442,7 @@ For unconditional compaction, use `rebuild_compact()`.
 
 To load an existing index, create `VectorEngine` with the same `index_path`.
 
-If the dimension is already stored in the index, use `dim=0`. The shard count, distance function, HNSW parameters and scorer configs are read from the index's manifest too, so `n_shards` does not need to be repeated.
+If the dimension is already stored in the index, use `dim=0`. The shard count, distance function, HNSW parameters, quantization and scorer configs are read from the index's manifest too, so `n_shards` does not need to be repeated.
 
 ```python
 engine = brinicle.VectorEngine(
@@ -459,6 +462,36 @@ Use this for read/search sessions after an index has already been built.
 One `VectorEngine` can be shared by many threads. Searches run in parallel; `finalize`, `delete_items`, `rebuild_compact`, `optimize_graph`, `close` and `destroy` wait for running searches and hold off new ones until they finish. Drive a write session (`init`, `ingest`, `finalize`) from one thread at a time.
 
 To keep searching while a long write runs, open a second `VectorEngine` on the same path for searches. Before each search it reloads any shard whose files another engine or process has changed, so it sees every completed write.
+
+---
+
+## Compressed Search
+
+An index created with `quantization="sq8"` stores, next to the float vectors,
+an 8-bit copy of every vector (one byte per dimension, scaled per dimension
+between its minimum and maximum). Searches with `compress_search=True` walk the
+graph on the 8-bit copy, which moves a quarter of the memory per visited node,
+and then rescore the best candidates with the float vectors. Returned
+distances are exact; only which candidates the search finds can differ a
+little from a float search.
+
+```python
+engine = brinicle.VectorEngine("vectors", dim=128, quantization="sq8")
+...
+ids = engine.search(q, k=10, efs=64, compress_search=True)
+ids = engine.search(q, k=10, efs=64)  # float search on the same index
+```
+
+Measured single-threaded at `efs=64` (SIFT-1M dim 128 / Fashion-MNIST dim 784):
+about 30% / 48% lower latency than the float search, with recall within
+0.001 of it. Your data decides how much recall changes: measure it.
+
+- Only `dist_func="l2"`. Any other metric is rejected when the index is created.
+- The index file grows by about `n * dim` bytes (128 MB for 1M x 128).
+- `quantization` is fixed when the index is created and stored in its
+  manifest; inserts, merges, `rebuild_compact` and `optimize_graph` keep it.
+  Reopening reads it from the manifest.
+- `compress_search=True` on an index created without quantization raises an error.
 
 ---
 
@@ -544,6 +577,7 @@ engine.search(
     efs=64,
     threshold=float("inf"),
     n_jobs=1,
+    compress_search=False,
 )
 ```
 
@@ -560,6 +594,7 @@ engine.search_with_distance(
     efs=64,
     threshold=float("inf"),
     n_jobs=1,
+    compress_search=False,
 )
 ```
 
@@ -576,6 +611,7 @@ engine.search_batch(
     efs=64,
     threshold=float("inf"),
     n_jobs=1,
+    compress_search=False,
 )
 ```
 

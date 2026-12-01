@@ -124,6 +124,11 @@ public:
 			params_.ef_search = static_cast<std::size_t>(std::stoull(require("ef_search")));
 			params_.build_n_threads = static_cast<std::size_t>(std::stoull(require("build_n_threads")));
 			params_.rng_seed = static_cast<std::size_t>(std::stoull(require("rng_seed")));
+			{
+				// indexes written before quantization existed have no key: none
+				auto it = kv.find("quantization");
+				params_.quantization = it == kv.end() ? std::string() : it->second;
+			}
 
 			auto get_float = [&](const char* key, float fallback) -> float {
 				auto it = kv.find(key);
@@ -175,57 +180,14 @@ public:
 				throw std::invalid_argument("dim must be greater than 0 when creating a new sharded index");
 			}
 
+			if (ghnsw::Index::quant_method_id(params_.quantization) != 0 && dist_func_ != "l2") {
+				throw std::invalid_argument("quantization '" + params_.quantization + "' supports dist_func 'l2' only");
+			}
+			if (params_.quantization == "none") params_.quantization.clear();
+
 			CombinedLock lock(global_lock_path_);
 			generation_ = 0;
-			std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
-			if (!out) {
-				throw std::runtime_error("failed to write manifest temp file");
-			}
-			// Full float precision, so a reopened index scores exactly like the one
-			// that wrote the manifest (the default 6 digits rounded the weights).
-			out << std::setprecision(std::numeric_limits<float>::max_digits10);
-
-			out << "magic=biscuits_can_fly\n";
-			out << "generation=" << generation_ << "\n";
-			out << "n_shards=" << n_shards_ << "\n";
-			out << "dim=" << dim_ << "\n";
-			out << "delta_ratio=" << delta_ratio_ << "\n";
-			out << "dist_func=" << dist_func_ << "\n";
-			out << "routing=fnv1a_external_id_mod_n_shards\n";
-			out << "M=" << params_.M << "\n";
-			out << "ef_construction=" << params_.ef_construction << "\n";
-			out << "ef_search=" << params_.ef_search << "\n";
-			out << "build_n_threads=" << params_.build_n_threads << "\n";
-			out << "rng_seed=" << params_.rng_seed << "\n";
-
-			out << "lexical.build_title_weight=" << lexical_cfg_.build_title_weight << "\n";
-			out << "lexical.build_attr_weight=" << lexical_cfg_.build_attr_weight << "\n";
-			out << "lexical.build_category_weight=" << lexical_cfg_.build_category_weight << "\n";
-			out << "lexical.build_subcategory_weight=" << lexical_cfg_.build_subcategory_weight << "\n";
-			out << "lexical.build_vector_weight=" << lexical_cfg_.build_vector_weight << "\n";
-			out << "lexical.build_category_penalty=" << lexical_cfg_.build_category_penalty << "\n";
-			out << "lexical.build_title_alpha=" << lexical_cfg_.build_title_alpha << "\n";
-			out << "lexical.build_title_beta=" << lexical_cfg_.build_title_beta << "\n";
-
-			out << "lexical.search_title_weight=" << lexical_cfg_.search_title_weight << "\n";
-			out << "lexical.search_attr_weight=" << lexical_cfg_.search_attr_weight << "\n";
-			out << "lexical.search_category_weight=" << lexical_cfg_.search_category_weight << "\n";
-			out << "lexical.search_subcategory_weight=" << lexical_cfg_.search_subcategory_weight << "\n";
-			out << "lexical.search_vector_weight=" << lexical_cfg_.search_vector_weight << "\n";
-			out << "lexical.search_category_penalty=" << lexical_cfg_.search_category_penalty << "\n";
-			out << "lexical.search_title_alpha=" << lexical_cfg_.search_title_alpha << "\n";
-			out << "lexical.search_title_beta=" << lexical_cfg_.search_title_beta << "\n";
-			out << "lexical.vector_normalized=" << (lexical_cfg_.vector_normalized ? 1 : 0) << "\n";
-
-			out << "autocomplete.build_position_decay=" << autocomplete_cfg_.build_position_decay << "\n";
-			out << "autocomplete.build_length_penalty=" << autocomplete_cfg_.build_length_penalty << "\n";
-			out << "autocomplete.search_position_decay=" << autocomplete_cfg_.search_position_decay << "\n";
-			out << "autocomplete.search_length_penalty=" << autocomplete_cfg_.search_length_penalty << "\n";
-
-			out.close();
-
-			atomic_rename(manifest_path_ + ".tmp", manifest_path_);
-			manifest_mtime_ = file_mtime(manifest_path_);
+			write_manifest_();
 		}
 
 		if (n_shards_ == 0) {
@@ -325,55 +287,7 @@ public:
 
 			++generation_;
 
-			std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
-			if (!out) {
-				throw std::runtime_error("failed to write manifest temp file");
-			}
-			// Full float precision, so a reopened index scores exactly like the one
-			// that wrote the manifest (the default 6 digits rounded the weights).
-			out << std::setprecision(std::numeric_limits<float>::max_digits10);
-
-			out << "magic=biscuits_can_fly\n";
-			out << "generation=" << generation_ << "\n";
-			out << "n_shards=" << n_shards_ << "\n";
-			out << "dim=" << dim_ << "\n";
-			out << "delta_ratio=" << delta_ratio_ << "\n";
-			out << "dist_func=" << dist_func_ << "\n";
-			out << "routing=fnv1a_external_id_mod_n_shards\n";
-			out << "M=" << params_.M << "\n";
-			out << "ef_construction=" << params_.ef_construction << "\n";
-			out << "ef_search=" << params_.ef_search << "\n";
-			out << "build_n_threads=" << params_.build_n_threads << "\n";
-			out << "rng_seed=" << params_.rng_seed << "\n";
-
-			out << "lexical.build_title_weight=" << lexical_cfg_.build_title_weight << "\n";
-			out << "lexical.build_attr_weight=" << lexical_cfg_.build_attr_weight << "\n";
-			out << "lexical.build_category_weight=" << lexical_cfg_.build_category_weight << "\n";
-			out << "lexical.build_subcategory_weight=" << lexical_cfg_.build_subcategory_weight << "\n";
-			out << "lexical.build_vector_weight=" << lexical_cfg_.build_vector_weight << "\n";
-			out << "lexical.build_category_penalty=" << lexical_cfg_.build_category_penalty << "\n";
-			out << "lexical.build_title_alpha=" << lexical_cfg_.build_title_alpha << "\n";
-			out << "lexical.build_title_beta=" << lexical_cfg_.build_title_beta << "\n";
-
-			out << "lexical.search_title_weight=" << lexical_cfg_.search_title_weight << "\n";
-			out << "lexical.search_attr_weight=" << lexical_cfg_.search_attr_weight << "\n";
-			out << "lexical.search_category_weight=" << lexical_cfg_.search_category_weight << "\n";
-			out << "lexical.search_subcategory_weight=" << lexical_cfg_.search_subcategory_weight << "\n";
-			out << "lexical.search_vector_weight=" << lexical_cfg_.search_vector_weight << "\n";
-			out << "lexical.search_category_penalty=" << lexical_cfg_.search_category_penalty << "\n";
-			out << "lexical.search_title_alpha=" << lexical_cfg_.search_title_alpha << "\n";
-			out << "lexical.search_title_beta=" << lexical_cfg_.search_title_beta << "\n";
-			out << "lexical.vector_normalized=" << (lexical_cfg_.vector_normalized ? 1 : 0) << "\n";
-
-			out << "autocomplete.build_position_decay=" << autocomplete_cfg_.build_position_decay << "\n";
-			out << "autocomplete.build_length_penalty=" << autocomplete_cfg_.build_length_penalty << "\n";
-			out << "autocomplete.search_position_decay=" << autocomplete_cfg_.search_position_decay << "\n";
-			out << "autocomplete.search_length_penalty=" << autocomplete_cfg_.search_length_penalty << "\n";
-
-			out.close();
-
-			atomic_rename(manifest_path_ + ".tmp", manifest_path_);
-			manifest_mtime_ = file_mtime(manifest_path_);
+			write_manifest_();
 
 			pending_ = false;
 			pending_mode_.clear();
@@ -391,8 +305,10 @@ public:
 		const int k,
 		const int efs,
 		float threshold = std::numeric_limits<float>::infinity(),
-		int n_jobs = 1
+		int n_jobs = 1,
+		bool compress_search = false
 	) {
+		check_compress_search_(compress_search);
 		if (!q || k <= 0) {
 			return {};
 		}
@@ -436,7 +352,7 @@ public:
 			uint32_t written = 0;
 
 			if (shard.main_idx_) {
-				auto pairs = shard.main_idx_->query(q, k, efs);
+				auto pairs = shard.main_idx_->search(q, k, efs, compress_search);
 				const bool has_deletes = shard.main_idx_->num_deletes_since_build() > 0;
 
 				if (!has_deletes && !use_threshold) {
@@ -489,7 +405,7 @@ public:
 			}
 
 			if (shard.delta_idx_) {
-				auto pairs = shard.delta_idx_->query(q, k, efs);
+				auto pairs = shard.delta_idx_->search(q, k, efs, compress_search);
 				const bool has_deletes = shard.delta_idx_->num_deletes_since_build() > 0;
 
 				if (!has_deletes && !use_threshold) {
@@ -621,8 +537,10 @@ public:
 		const int k,
 		const int efs,
 		float threshold = std::numeric_limits<float>::infinity(),
-		int n_jobs = 1
+		int n_jobs = 1,
+		bool compress_search = false
 	) {
+		check_compress_search_(compress_search);
 		if (!q || k <= 0) {
 			return {};
 		}
@@ -666,7 +584,7 @@ public:
 			uint32_t written = 0;
 
 			if (shard.main_idx_) {
-				auto pairs = shard.main_idx_->query(q, k, efs);
+				auto pairs = shard.main_idx_->search(q, k, efs, compress_search);
 				const bool has_deletes = shard.main_idx_->num_deletes_since_build() > 0;
 
 				if (!has_deletes && !use_threshold) {
@@ -719,7 +637,7 @@ public:
 			}
 
 			if (shard.delta_idx_) {
-				auto pairs = shard.delta_idx_->query(q, k, efs);
+				auto pairs = shard.delta_idx_->search(q, k, efs, compress_search);
 				const bool has_deletes = shard.delta_idx_->num_deletes_since_build() > 0;
 
 				if (!has_deletes && !use_threshold) {
@@ -846,8 +764,10 @@ public:
 		const int k,
 		const int efs,
 		float threshold = std::numeric_limits<float>::infinity(),
-		int n_jobs = 1
+		int n_jobs = 1,
+		bool compress_search = false
 	) {
+		check_compress_search_(compress_search);
 		std::vector<std::vector<std::string>> out(nq);
 
 		if (!Q || nq == 0 || k <= 0) {
@@ -882,7 +802,7 @@ public:
 				const uint32_t sid = static_cast<uint32_t>(shard_id);
 
 				if (shard.main_idx_) {
-					auto pairs = shard.main_idx_->query(q, k, efs);
+					auto pairs = shard.main_idx_->search(q, k, efs, compress_search);
 					const bool has_deletes =
 						shard.main_idx_->num_deletes_since_build() > 0;
 
@@ -939,7 +859,7 @@ public:
 				}
 
 				if (shard.delta_idx_) {
-					auto pairs = shard.delta_idx_->query(q, k, efs);
+					auto pairs = shard.delta_idx_->search(q, k, efs, compress_search);
 					const bool has_deletes =
 						shard.delta_idx_->num_deletes_since_build() > 0;
 
@@ -1110,30 +1030,7 @@ public:
 		if (deleted > 0) {
 			++generation_;
 
-			std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
-			if (!out) {
-				throw std::runtime_error("failed to write manifest temp file after delete");
-			}
-			// Full float precision, so a reopened index scores exactly like the one
-			// that wrote the manifest (the default 6 digits rounded the weights).
-			out << std::setprecision(std::numeric_limits<float>::max_digits10);
-
-			out << "magic=biscuits_can_fly\n";
-			out << "generation=" << generation_ << "\n";
-			out << "n_shards=" << n_shards_ << "\n";
-			out << "dim=" << dim_ << "\n";
-			out << "delta_ratio=" << delta_ratio_ << "\n";
-			out << "dist_func=" << dist_func_ << "\n";
-			out << "routing=fnv1a_external_id_mod_n_shards\n";
-			out << "M=" << params_.M << "\n";
-			out << "ef_construction=" << params_.ef_construction << "\n";
-			out << "ef_search=" << params_.ef_search << "\n";
-			out << "build_n_threads=" << params_.build_n_threads << "\n";
-			out << "rng_seed=" << params_.rng_seed << "\n";
-			out.close();
-
-			atomic_rename(manifest_path_ + ".tmp", manifest_path_);
-			manifest_mtime_ = file_mtime(manifest_path_);
+			write_manifest_();
 		}
 
 		if (not_found) {
@@ -1155,30 +1052,7 @@ public:
 
 		++generation_;
 
-		std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
-		if (!out) {
-			throw std::runtime_error("failed to write manifest temp file after rebuild_compact");
-		}
-		// Full float precision, so a reopened index scores exactly like the one
-		// that wrote the manifest (the default 6 digits rounded the weights).
-		out << std::setprecision(std::numeric_limits<float>::max_digits10);
-
-		out << "magic=biscuits_can_fly\n";
-		out << "generation=" << generation_ << "\n";
-		out << "n_shards=" << n_shards_ << "\n";
-		out << "dim=" << dim_ << "\n";
-		out << "delta_ratio=" << delta_ratio_ << "\n";
-		out << "dist_func=" << dist_func_ << "\n";
-		out << "routing=fnv1a_external_id_mod_n_shards\n";
-		out << "M=" << params_.M << "\n";
-		out << "ef_construction=" << params_.ef_construction << "\n";
-		out << "ef_search=" << params_.ef_search << "\n";
-		out << "build_n_threads=" << params_.build_n_threads << "\n";
-		out << "rng_seed=" << params_.rng_seed << "\n";
-		out.close();
-
-		atomic_rename(manifest_path_ + ".tmp", manifest_path_);
-		manifest_mtime_ = file_mtime(manifest_path_);
+		write_manifest_();
 	}
 
 	bool needs_rebuild() {
@@ -1208,31 +1082,74 @@ public:
 		if (touched) {
 			++generation_;
 
-			std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
-			if (!out) {
-				throw std::runtime_error("failed to write manifest temp file after optimize_graph");
-			}
-			// Full float precision, so a reopened index scores exactly like the one
-			// that wrote the manifest (the default 6 digits rounded the weights).
-			out << std::setprecision(std::numeric_limits<float>::max_digits10);
-
-			out << "magic=biscuits_can_fly\n";
-			out << "generation=" << generation_ << "\n";
-			out << "n_shards=" << n_shards_ << "\n";
-			out << "dim=" << dim_ << "\n";
-			out << "delta_ratio=" << delta_ratio_ << "\n";
-			out << "dist_func=" << dist_func_ << "\n";
-			out << "routing=fnv1a_external_id_mod_n_shards\n";
-			out << "M=" << params_.M << "\n";
-			out << "ef_construction=" << params_.ef_construction << "\n";
-			out << "ef_search=" << params_.ef_search << "\n";
-			out << "build_n_threads=" << params_.build_n_threads << "\n";
-			out << "rng_seed=" << params_.rng_seed << "\n";
-			out.close();
-
-			atomic_rename(manifest_path_ + ".tmp", manifest_path_);
-			manifest_mtime_ = file_mtime(manifest_path_);
+			write_manifest_();
 		}
+	}
+
+	const std::string& quantization() const noexcept { return params_.quantization; }
+
+	void check_compress_search_(bool compress_search) const {
+		if (compress_search && params_.quantization.empty()) {
+			throw std::runtime_error(
+				"compress_search needs an index built with quantization (e.g. quantization='sq8')");
+		}
+	}
+
+	// Writes the manifest (temp file + atomic rename). Callers hold the global
+	// lock. Every writer goes through here so no key is ever dropped: a
+	// reopened index must get back exactly the config it was built with.
+	void write_manifest_() {
+		std::ofstream out(manifest_path_ + ".tmp", std::ios::binary | std::ios::trunc);
+		if (!out) {
+			throw std::runtime_error("failed to write manifest temp file");
+		}
+		// Full float precision, so a reopened index scores exactly like the one
+		// that wrote the manifest (the default 6 digits rounded the weights).
+		out << std::setprecision(std::numeric_limits<float>::max_digits10);
+
+		out << "magic=biscuits_can_fly\n";
+		out << "generation=" << generation_ << "\n";
+		out << "n_shards=" << n_shards_ << "\n";
+		out << "dim=" << dim_ << "\n";
+		out << "delta_ratio=" << delta_ratio_ << "\n";
+		out << "dist_func=" << dist_func_ << "\n";
+		out << "routing=fnv1a_external_id_mod_n_shards\n";
+		out << "M=" << params_.M << "\n";
+		out << "ef_construction=" << params_.ef_construction << "\n";
+		out << "ef_search=" << params_.ef_search << "\n";
+		out << "build_n_threads=" << params_.build_n_threads << "\n";
+		out << "rng_seed=" << params_.rng_seed << "\n";
+		out << "quantization=" << params_.quantization << "\n";
+
+		out << "lexical.build_title_weight=" << lexical_cfg_.build_title_weight << "\n";
+		out << "lexical.build_attr_weight=" << lexical_cfg_.build_attr_weight << "\n";
+		out << "lexical.build_category_weight=" << lexical_cfg_.build_category_weight << "\n";
+		out << "lexical.build_subcategory_weight=" << lexical_cfg_.build_subcategory_weight << "\n";
+		out << "lexical.build_vector_weight=" << lexical_cfg_.build_vector_weight << "\n";
+		out << "lexical.build_category_penalty=" << lexical_cfg_.build_category_penalty << "\n";
+		out << "lexical.build_title_alpha=" << lexical_cfg_.build_title_alpha << "\n";
+		out << "lexical.build_title_beta=" << lexical_cfg_.build_title_beta << "\n";
+		out << "lexical.search_title_weight=" << lexical_cfg_.search_title_weight << "\n";
+		out << "lexical.search_attr_weight=" << lexical_cfg_.search_attr_weight << "\n";
+		out << "lexical.search_category_weight=" << lexical_cfg_.search_category_weight << "\n";
+		out << "lexical.search_subcategory_weight=" << lexical_cfg_.search_subcategory_weight << "\n";
+		out << "lexical.search_vector_weight=" << lexical_cfg_.search_vector_weight << "\n";
+		out << "lexical.search_category_penalty=" << lexical_cfg_.search_category_penalty << "\n";
+		out << "lexical.search_title_alpha=" << lexical_cfg_.search_title_alpha << "\n";
+		out << "lexical.search_title_beta=" << lexical_cfg_.search_title_beta << "\n";
+		out << "lexical.vector_normalized=" << (lexical_cfg_.vector_normalized ? 1 : 0) << "\n";
+
+		out << "autocomplete.build_position_decay=" << autocomplete_cfg_.build_position_decay << "\n";
+		out << "autocomplete.build_length_penalty=" << autocomplete_cfg_.build_length_penalty << "\n";
+		out << "autocomplete.search_position_decay=" << autocomplete_cfg_.search_position_decay << "\n";
+		out << "autocomplete.search_length_penalty=" << autocomplete_cfg_.search_length_penalty << "\n";
+
+		out.close();
+		if (!out) {
+			throw std::runtime_error("failed to write manifest temp file");
+		}
+		atomic_rename(manifest_path_ + ".tmp", manifest_path_);
+		manifest_mtime_ = file_mtime(manifest_path_);
 	}
 
 	void close() {

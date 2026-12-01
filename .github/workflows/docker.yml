@@ -50,6 +50,9 @@ jobs:
       - name: Engine isolation tests
         run: python tests/engine_isolation_test.py
 
+      - name: Quantization tests
+        run: python tests/quantization_test.py
+
       - name: Server tests
         env:
           BRINICLE_SERVER_BIN: build-server/brinicle-server

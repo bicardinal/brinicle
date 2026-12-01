@@ -1,6 +1,6 @@
 // Single-thread benchmark of ghnsw::Index::query() on raw float32 data.
 //
-//   build:  query_bench build  <train.f32> <dim> <out.idx> [M=16] [efc=200] [threads=16]
+//   build:  query_bench build  <train.f32> <dim> <out.idx> [M=16] [efc=200] [threads=16] [quantization=""|sq8]
 //   search: query_bench search <out.idx> <test.f32> <gt.i32> [k=10] [ef=64,128,256] [reps=3] [nq=all]
 //
 // train/test are row-major float32, gt is int32 [nq x 100] (ann-benchmarks
@@ -8,6 +8,9 @@
 // the sorted top-k ids, so an optimisation can be checked to return exactly
 // the same results as before. The checksum hashes external ids sorted by
 // (distance, external id), so relabelled indexes compare equal.
+//
+// BENCH_COMPRESSED=<rerank> searches with query_compressed() (index built
+// with quantization sq8; rerank 0 = rescore all ef candidates).
 
 #include "../brinicle/src/hnsw.h"
 
@@ -51,6 +54,7 @@ static int cmd_build(int argc, char** argv) {
 	P.ef_construction = argc > 6 ? std::stoi(argv[6]) : 200;
 	P.build_n_threads = argc > 7 ? (uint32_t)std::stoi(argv[7]) : 16;
 	P.save_path = out;
+	if (argc > 8) P.quantization = argv[8];
 
 	std::ifstream f(train, std::ios::binary | std::ios::ate);
 	const size_t n = (size_t)f.tellg() / (dim * sizeof(float));
@@ -77,17 +81,11 @@ static int cmd_search(int argc, char** argv) {
 	const int reps = argc > 7 ? std::stoi(argv[7]) : 3;
 
 	ghnsw::Index idx(idx_path, 64, "l2");
-	// BENCH_SQ8=<rerank> switches to the opt-in SQ8 traversal (0 = rerank all ef)
-	const char* sq8 = std::getenv("BENCH_SQ8");
-	const int sq8_rerank = sq8 ? std::atoi(sq8) : -1;
-	if (sq8) {
-		auto ts = clk::now();
-		if (!idx.enable_sq8_traversal()) { std::fprintf(stderr, "sq8 unavailable\n"); return 1; }
-		std::printf("sq8 traversal enabled in %.2fs, rerank=%d\n",
-			std::chrono::duration<double>(clk::now() - ts).count(), sq8_rerank);
-	}
+	const char* comp = std::getenv("BENCH_COMPRESSED");
+	const int rerank = comp ? std::atoi(comp) : 0;
+	if (comp) std::printf("compressed search, rerank=%d\n", rerank);
 	auto run_query = [&](const float* q, int kk, int ef) {
-		return sq8 ? idx.query_sq8(q, kk, ef, sq8_rerank) : idx.query(q, kk, ef);
+		return comp ? idx.query_compressed(q, kk, ef, rerank) : idx.query(q, kk, ef);
 	};
 	const size_t dim = (size_t)idx.dim();
 	size_t nq = Q.size() / dim;

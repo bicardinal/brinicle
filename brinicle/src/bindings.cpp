@@ -125,7 +125,8 @@ PYBIND11_MODULE(_brinicle, m) {
 		.def_readwrite("ef_construction", &ghnsw::Params::ef_construction)
 		.def_readwrite("ef_search", &ghnsw::Params::ef_search)
 		.def_readwrite("build_n_threads", &ghnsw::Params::build_n_threads)
-		.def_readwrite("rng_seed", &ghnsw::Params::rng_seed);
+		.def_readwrite("rng_seed", &ghnsw::Params::rng_seed)
+		.def_readwrite("quantization", &ghnsw::Params::quantization);
 
 
 	py::class_<ghnsw::LexicalConfig>(m, "LexicalConfig")
@@ -170,8 +171,10 @@ PYBIND11_MODULE(_brinicle, m) {
 						 const std::string& dist_func,
 						 const ghnsw::LexicalConfig& lexical_config,
 						 const ghnsw::AutocompleteConfig& autocomplete_config,
-						 std::size_t n_shards) {
+						 std::size_t n_shards,
+						 const std::string& quantization) {
 			ghnsw::Params params;
+			params.quantization = quantization;
 			params.M = M;
 			params.ef_construction = ef_construction;
 			params.ef_search = ef_search;
@@ -193,7 +196,8 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("dist_func") = "l2",
 		py::arg("lexical_config") = ghnsw::LexicalConfig(),
 		py::arg("autocomplete_config") = ghnsw::AutocompleteConfig(),
-		py::arg("n_shards") = 0  // 0: from the manifest of an existing index, else 1
+		py::arg("n_shards") = 0,  // 0: from the manifest of an existing index, else 1
+		py::arg("quantization") = ""  // "sq8": store codes for compress_search; fixed at creation
 		)
 
 
@@ -302,7 +306,8 @@ PYBIND11_MODULE(_brinicle, m) {
 						  int k,
 						  int efs,
 						  float threshold,
-						  int n_jobs) {
+						  int n_jobs,
+						  bool compress_search) {
 			check_f32_1d(q, "q");
 			auto a = py::array_t<float, py::array::c_style | py::array::forcecast>(q);
 			if ((std::size_t)a.shape(0) != self.dim()) {
@@ -311,7 +316,7 @@ PYBIND11_MODULE(_brinicle, m) {
 			std::vector<std::string> out;
 			{
 				py::gil_scoped_release rel;
-				out = self.search(a.data(), k, efs, threshold, n_jobs);
+				out = self.search(a.data(), k, efs, threshold, n_jobs, compress_search);
 			}
 			return out;
 		},
@@ -320,6 +325,7 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("efs") = 64,
 		py::arg("threshold") = std::numeric_limits<float>::infinity(),
 		py::arg("n_jobs") = 1,
+		py::arg("compress_search") = false,
 		"Search, and return external IDs")
 
 		.def("search_batch", [](ghnsw_mgr::ShardedVectorEngine& self,
@@ -327,7 +333,8 @@ PYBIND11_MODULE(_brinicle, m) {
 								int k,
 								int efs,
 								float threshold,
-								int n_jobs) {
+								int n_jobs,
+								bool compress_search) {
 			check_f32_2d(Q, "Q");
 			auto a = py::array_t<float, py::array::c_style | py::array::forcecast>(Q);
 			if ((std::size_t)a.shape(1) != self.dim()) {
@@ -343,7 +350,8 @@ PYBIND11_MODULE(_brinicle, m) {
 					k,
 					efs,
 					threshold,
-					n_jobs
+					n_jobs,
+					compress_search
 				);
 			}
 			return out;
@@ -353,6 +361,7 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("efs") = 64,
 		py::arg("threshold") = std::numeric_limits<float>::infinity(),
 		py::arg("n_jobs") = 1,
+		py::arg("compress_search") = false,
 		"Batch search, and return external IDs for each query")
 
 		.def("search_with_distance", [](ghnsw_mgr::ShardedVectorEngine& self,
@@ -360,7 +369,8 @@ PYBIND11_MODULE(_brinicle, m) {
 										int k,
 										int efs,
 										float threshold,
-										int n_jobs) {
+										int n_jobs,
+										bool compress_search) {
 			check_f32_1d(q, "q");
 			auto a = py::array_t<float, py::array::c_style | py::array::forcecast>(q);
 			if ((std::size_t)a.shape(0) != self.dim()) {
@@ -369,7 +379,7 @@ PYBIND11_MODULE(_brinicle, m) {
 			std::vector<std::pair<std::string, float>> out;
 			{
 				py::gil_scoped_release rel;
-				out = self.search_with_distance(a.data(), k, efs, threshold, n_jobs);
+				out = self.search_with_distance(a.data(), k, efs, threshold, n_jobs, compress_search);
 			}
 			return out;
 		},
@@ -378,6 +388,7 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("efs") = 64,
 		py::arg("threshold") = std::numeric_limits<float>::infinity(),
 		py::arg("n_jobs") = 1,
+		py::arg("compress_search") = false,
 		"Search, and return external IDs with distances")
 
 		.def("needs_rebuild", &ghnsw_mgr::ShardedVectorEngine::needs_rebuild)
@@ -387,5 +398,6 @@ PYBIND11_MODULE(_brinicle, m) {
 		.def_property_readonly("dim", &ghnsw_mgr::ShardedVectorEngine::dim)
 		.def_property_readonly("has_index", &ghnsw_mgr::ShardedVectorEngine::has_index)
 		.def_property_readonly("n_shards", &ghnsw_mgr::ShardedVectorEngine::n_shards)
+		.def_property_readonly("quantization", &ghnsw_mgr::ShardedVectorEngine::quantization)
 		.def_property_readonly("generation", &ghnsw_mgr::ShardedVectorEngine::generation);
 }

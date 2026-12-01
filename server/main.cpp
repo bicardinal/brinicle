@@ -482,6 +482,7 @@ json index_info(IndexEntry& e) {
 	j["M"] = kv.count("M") ? std::stoi(kv["M"]) : 0;
 	j["ef_construction"] = kv.count("ef_construction") ? std::stoi(kv["ef_construction"]) : 0;
 	j["ef_search"] = e.default_ef;
+	j["quantization"] = e.engine->quantization().empty() ? json(nullptr) : json(e.engine->quantization());
 	e.engine->refresh();  // show segments a build or another process just wrote
 	j["has_index"] = e.engine->has_index();
 	j["main_size"] = e.engine->main_size();
@@ -543,6 +544,12 @@ void handle_create(Registry& reg, const httplib::Request& req, httplib::Response
 	if (p.M < 2 || p.M > 2048) fail(400, "'M' must be in [2, 2048]");
 	if (p.ef_construction < 1 || p.ef_search < 1) fail(400, "'ef_construction' and 'ef_search' must be >= 1");
 	if (p.build_n_threads < 1) fail(400, "'build_n_threads' must be >= 1");
+	if (body.contains("quantization") && !body["quantization"].is_null()) {
+		p.quantization = json_get<std::string>(body, "quantization", "");
+		if (p.quantization == "none") p.quantization.clear();
+		if (!p.quantization.empty() && p.quantization != "sq8") fail(400, "'quantization' must be null or \"sq8\"");
+		if (!p.quantization.empty() && dist != "l2") fail(400, "'quantization' \"sq8\" needs dist_func \"l2\"");
+	}
 
 	ghnsw::LexicalConfig lex;
 	ghnsw::AutocompleteConfig ac;
@@ -680,6 +687,9 @@ void handle_search(Registry& reg, const httplib::Request& req, httplib::Response
 	const int efs = static_cast<int>(param_int(req, "efs", entry->default_ef));
 	const int n_jobs = param_n_jobs(req);
 	const float threshold = param_float(req, "threshold", std::numeric_limits<float>::infinity());
+	const bool compress = param_bool(req, "compress_search", false);
+	if (compress && eng.quantization().empty())
+		fail(400, "'compress_search' needs an index created with \"quantization\": \"sq8\"");
 	const bool distances = param_bool(req, "distances", false);
 	if (k < 1 || k > 100000) fail(400, "'k' must be in [1, 100000]");
 	if (efs < 1) fail(400, "'efs' must be >= 1");
@@ -691,7 +701,7 @@ void handle_search(Registry& reg, const httplib::Request& req, httplib::Response
 
 	std::string out;
 	if (distances) {
-		auto r = eng.search_with_distance(q, k, efs, threshold, n_jobs);
+		auto r = eng.search_with_distance(q, k, efs, threshold, n_jobs, compress);
 		out = "{\"results\":[";
 		for (std::size_t i = 0; i < r.size(); ++i) {
 			if (i) out.push_back(',');
@@ -703,7 +713,7 @@ void handle_search(Registry& reg, const httplib::Request& req, httplib::Response
 		}
 		out += "]}";
 	} else {
-		auto ids = eng.search(q, k, efs, threshold, n_jobs);
+		auto ids = eng.search(q, k, efs, threshold, n_jobs, compress);
 		out = "{\"ids\":";
 		append_id_array(out, ids);
 		out.push_back('}');
@@ -718,13 +728,16 @@ void handle_search_batch(Registry& reg, const httplib::Request& req, httplib::Re
 	const int efs = static_cast<int>(param_int(req, "efs", entry->default_ef));
 	const int n_jobs = param_n_jobs(req);
 	const float threshold = param_float(req, "threshold", std::numeric_limits<float>::infinity());
+	const bool compress = param_bool(req, "compress_search", false);
+	if (compress && eng.quantization().empty())
+		fail(400, "'compress_search' needs an index created with \"quantization\": \"sq8\"");
 	if (k < 1 || k > 100000) fail(400, "'k' must be in [1, 100000]");
 	if (efs < 1) fail(400, "'efs' must be >= 1");
 
 	std::size_t nq = 0;
 	std::vector<float> scratch;
 	const float* q = query_vectors(req, eng.dim(), nq, scratch);
-	auto results = eng.search_batch(q, nq, k, efs, threshold, n_jobs);
+	auto results = eng.search_batch(q, nq, k, efs, threshold, n_jobs, compress);
 
 	std::string out = "{\"ids\":[";
 	for (std::size_t i = 0; i < results.size(); ++i) {

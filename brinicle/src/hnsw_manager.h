@@ -189,7 +189,30 @@ public:
 		int flags = O_RDWR | O_CREAT;
 		if (truncate) flags |= O_TRUNC;
 
-		fd_ = ::open(path_.c_str(), flags, 0644);
+		// Held while the file is open: cleanup_orphaned_temps() deletes a
+		// pending ingest file only when it can take this lock, i.e. when the
+		// writer that owned it is gone (in this or any other process). Take it
+		// blocking (a cleanup holds it only for a moment), then check the path
+		// still names the file we locked: a cleanup may have unlinked it
+		// between our open() and flock(). If so, create it again.
+		for (int attempt = 0;; ++attempt) {
+			fd_ = ::open(path_.c_str(), flags, 0644);
+			if (fd_ < 0) break;
+			if (::flock(fd_, LOCK_EX) != 0) {
+				const int err = errno;
+				::close(fd_);
+				fd_ = -1;
+				throw std::runtime_error("VectorIngestWriter: flock failed on '" + path_ + "': " + std::strerror(err));
+			}
+			struct stat held{}, named{};
+			if (::fstat(fd_, &held) == 0 && ::stat(path_.c_str(), &named) == 0 &&
+				held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
+				break;
+			}
+			::close(fd_);
+			fd_ = -1;
+			if (attempt >= 100) throw std::runtime_error("VectorIngestWriter: '" + path_ + "' keeps disappearing");
+		}
 		if (fd_ < 0) {
 			int error_code = errno;
 			std::string error_message = "VectorIngestWriter: Failed to open file '" + path_ + "'. ";
@@ -225,10 +248,6 @@ public:
 			}
 			throw std::runtime_error(error_message);
 		}
-		// Held while the file is open: cleanup_orphaned_temps() deletes a
-		// pending ingest file only when it can take this lock, i.e. when the
-		// writer that owned it is gone (in this or any other process).
-		::flock(fd_, LOCK_EX | LOCK_NB);
 	}
 
 	void ingest(const std::string& external_id, const float* vec) {
@@ -347,7 +366,8 @@ public:
 		const float* q,
 		const int k,
 		const int efs,
-		float threshold = std::numeric_limits<float>::infinity()
+		float threshold = std::numeric_limits<float>::infinity(),
+		bool compress_search = false
 	) {
 		if (!main_idx_ && !delta_idx_) {
 			return {};
@@ -355,16 +375,17 @@ public:
 
 		check_and_reload_if_needed();
 
-		return search_no_reload(q, k, efs, threshold);
+		return search_no_reload(q, k, efs, threshold, compress_search);
 	}
 
 	std::vector<std::string> search_no_reload(const float* q, const int k, const int efs,
-		float threshold = std::numeric_limits<float>::infinity()
+		float threshold = std::numeric_limits<float>::infinity(),
+		bool compress_search = false
 	) {
 		std::vector<SearchResult> all_results;
 
 		if (main_idx_) {
-			auto pairs = main_idx_->query(q, k, efs);
+			auto pairs = main_idx_->search(q, k, efs, compress_search);
 			for (const auto& p : pairs) {
 				if (!main_idx_->is_deleted(p.second) && p.first < threshold) {
 					all_results.push_back({p.first, main_idx_->external_id(p.second)});
@@ -373,7 +394,7 @@ public:
 		}
 
 		if (delta_idx_) {
-			auto pairs = delta_idx_->query(q, k, efs);
+			auto pairs = delta_idx_->search(q, k, efs, compress_search);
 			for (const auto& p : pairs) {
 				if (!delta_idx_->is_deleted(p.second) && p.first < threshold) {
 					all_results.push_back({p.first, delta_idx_->external_id(p.second)});
@@ -402,7 +423,8 @@ public:
 		const int k,
 		const int efs,
 		float threshold = std::numeric_limits<float>::infinity(),
-		int n_jobs = 1
+		int n_jobs = 1,
+		bool compress_search = false
 	) {
 		std::vector<std::vector<std::string>> out(nq);
 
@@ -434,7 +456,8 @@ public:
 				q,
 				k,
 				efs,
-				threshold
+				threshold,
+				compress_search
 			);
 		}
 
@@ -449,7 +472,8 @@ public:
 
 	std::vector<std::pair<std::string, float>>
 	search_with_distance(const float* q, const int k, const int efs,
-		float threshold = std::numeric_limits<float>::infinity()
+		float threshold = std::numeric_limits<float>::infinity(),
+		bool compress_search = false
 	) {
 		if (!main_idx_ && !delta_idx_) {
 			return {};
@@ -460,7 +484,7 @@ public:
 		std::vector<SearchResult> all_results;
 
 		if (main_idx_) {
-			auto pairs = main_idx_->query(q, k, efs);
+			auto pairs = main_idx_->search(q, k, efs, compress_search);
 			for (const auto& p : pairs) {
 				if (!main_idx_->is_deleted(p.second) && p.first < threshold) {
 					all_results.push_back({
@@ -472,7 +496,7 @@ public:
 		}
 
 		if (delta_idx_) {
-			auto pairs = delta_idx_->query(q, k, efs);
+			auto pairs = delta_idx_->search(q, k, efs, compress_search);
 			for (const auto& p : pairs) {
 				if (!delta_idx_->is_deleted(p.second) && p.first < threshold) {
 					all_results.push_back({
@@ -686,6 +710,7 @@ public:
 		// build to temp file
 		const std::string tmp_main = unique_temp_file(delta_path_, ".new");
 		build_params.save_path = tmp_main;
+		build_params.quantization = params_.quantization;  // fixed when the index was created
 
 		const std::string tmp = unique_temp_file(tmp_base);
 
@@ -727,6 +752,7 @@ public:
 
 		const std::string tmp_main = unique_temp_file(main_path_, ".new");
 		build_params.save_path = tmp_main;
+		build_params.quantization = params_.quantization;  // fixed when the index was created
 
 		const std::string tmp_prefix = unique_temp_file(tmp_base);
 		const std::string alive_vec_path = unique_temp_file(base_index_path_, ".compact.vec.tmp");
@@ -1000,6 +1026,7 @@ private:
 	void build_from_scratch(ghnsw::Params build_params, const std::string& tmp_prefix_base) {
 		const std::string tmp_main = main_path_ + ".new";
 		build_params.save_path = tmp_main;
+		build_params.quantization = params_.quantization;  // fixed when the index was created
 		const std::string tmp = unique_temp_file(tmp_prefix_base);
 
 		{
@@ -1036,6 +1063,7 @@ private:
 		const std::string tmp = unique_temp_file(tmp_prefix_base);
 		const std::string tmp_delta = unique_temp_file(delta_path_, ".new");
 		build_params.save_path = tmp_delta;
+		build_params.quantization = params_.quantization;  // fixed when the index was created
 
 		{
 			ghnsw::Index builder(combined_vec_path, combined_ids, dim_, build_params, tmp, dist_func_, &scorer_cfgs_);
@@ -1088,6 +1116,7 @@ private:
 		const std::string tmp = unique_temp_file(tmp_prefix_base);
 		const std::string tmp_main = unique_temp_file(main_path_, ".new");
 		build_params.save_path = tmp_main;
+		build_params.quantization = params_.quantization;  // fixed when the index was created
 
 		{
 			ghnsw::Index builder(merged_vec_path, merged_ids, dim_, build_params, tmp, dist_func_, &scorer_cfgs_);

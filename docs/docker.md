@@ -118,8 +118,8 @@ Binary bodies are little-endian. Errors return `{"error": "..."}` with a 4xx/5xx
 | DELETE | `/indexes/{name}` | | removes the index and its files |
 | POST | `/indexes/{name}/ingest?mode=build\|insert\|upsert&optimize=true` | rows | job (202) |
 | GET | `/jobs/{id}` | | job |
-| POST | `/indexes/{name}/search?k=10&efs=&threshold=&distances=false&n_jobs=1` | one float32 vector | `{"ids":[...]}` or `{"results":[{"id","distance"}]}` |
-| POST | `/indexes/{name}/search/batch?k=10&efs=&threshold=&n_jobs=1` | n float32 vectors | `{"ids":[[...], ...]}` |
+| POST | `/indexes/{name}/search?k=10&efs=&threshold=&distances=false&n_jobs=1&compress_search=false` | one float32 vector | `{"ids":[...]}` or `{"results":[{"id","distance"}]}` |
+| POST | `/indexes/{name}/search/batch?k=10&efs=&threshold=&n_jobs=1&compress_search=false` | n float32 vectors | `{"ids":[[...], ...]}` |
 | POST | `/indexes/{name}/delete` | `{"ids":[...]}` | `{"deleted","not_found"}` |
 | POST | `/indexes/{name}/rebuild` | | job (202): rebuild from live vectors, drops deletes, merges the delta |
 | POST | `/indexes/{name}/optimize` | | job (202): rebuilds only if needed; `rebuilt` says if it did |
@@ -128,7 +128,10 @@ Create body: `name` (1-64 of `A-Z a-z 0-9 _ -`), `dim`, and optionally
 `dist_func` (`l2`, `cosine_distance`, `dot_product_distance`, `lexical`,
 `autocomplete`), `n_shards`, `delta_ratio`, `M`, `ef_construction`, `ef_search`
 (default `efs` for searches), `build_n_threads`, `seed`, `lexical_config`,
-`autocomplete_config`. They are stored in the index manifest.
+`autocomplete_config`, `quantization` (`"sq8"`, `l2` only: enables
+`compress_search=true` on searches, see
+[Compressed Search](vector_engine.md#compressed-search)). They are stored in
+the index manifest.
 
 **Ingest rows** are `[u16 id_len][id_len bytes of UTF-8 id][dim × float32]`,
 repeated. The rows are streamed into the engine as they arrive, so an ingest

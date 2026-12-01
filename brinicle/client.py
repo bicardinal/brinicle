@@ -202,7 +202,10 @@ class Client:
         seed: int = 0,
         lexical_config: Any = None,
         autocomplete_config: Any = None,
+        quantization: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """quantization="sq8" stores compressed vectors so searches can use
+        compress_search=True (l2 only; fixed when the index is created)."""
         body: Dict[str, Any] = {
             "name": name,
             "dim": dim,
@@ -214,6 +217,7 @@ class Client:
             "ef_search": ef_search,
             "build_n_threads": build_n_threads,
             "seed": seed,
+            "quantization": quantization,
         }
         lex = _config_dict(lexical_config, _LEXICAL_FIELDS)
         ac = _config_dict(autocomplete_config, _AUTOCOMPLETE_FIELDS)
@@ -347,12 +351,14 @@ class Client:
         efs: Optional[int] = None,
         threshold: Optional[float] = None,
         n_jobs: int = 1,
+        compress_search: bool = False,
     ) -> List[str]:
         q = np.ascontiguousarray(q, dtype="<f4").reshape(-1)
         r = self._request(
             "POST",
             f"/indexes/{name}/search",
-            params={"k": k, "efs": efs, "threshold": threshold, "n_jobs": n_jobs},
+            params={"k": k, "efs": efs, "threshold": threshold, "n_jobs": n_jobs,
+                    "compress_search": compress_search},
             body=q.tobytes(),
             content_type="application/octet-stream",
         )
@@ -366,6 +372,7 @@ class Client:
         efs: Optional[int] = None,
         threshold: Optional[float] = None,
         n_jobs: int = 1,
+        compress_search: bool = False,
     ) -> List[Tuple[str, float]]:
         q = np.ascontiguousarray(q, dtype="<f4").reshape(-1)
         r = self._request(
@@ -377,6 +384,7 @@ class Client:
                 "threshold": threshold,
                 "n_jobs": n_jobs,
                 "distances": True,
+                "compress_search": compress_search,
             },
             body=q.tobytes(),
             content_type="application/octet-stream",
@@ -391,6 +399,7 @@ class Client:
         efs: Optional[int] = None,
         threshold: Optional[float] = None,
         n_jobs: int = 1,
+        compress_search: bool = False,
     ) -> List[List[str]]:
         Q = np.ascontiguousarray(Q, dtype="<f4")
         if Q.ndim != 2:
@@ -398,7 +407,8 @@ class Client:
         r = self._request(
             "POST",
             f"/indexes/{name}/search/batch",
-            params={"k": k, "efs": efs, "threshold": threshold, "n_jobs": n_jobs},
+            params={"k": k, "efs": efs, "threshold": threshold, "n_jobs": n_jobs,
+                    "compress_search": compress_search},
             body=Q.tobytes(),
             content_type="application/octet-stream",
         )
