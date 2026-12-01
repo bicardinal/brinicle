@@ -77,6 +77,7 @@ static int cmd_search(int argc, char** argv) {
 	const int reps = argc > 7 ? std::stoi(argv[7]) : 3;
 
 	ghnsw::Index idx(idx_path, 64, "l2");
+	auto run_query = [&](const float* q, int kk, int ef) { return idx.query(q, kk, ef); };
 	const size_t dim = (size_t)idx.dim();
 	size_t nq = Q.size() / dim;
 	if (argc > 8) nq = std::min(nq, (size_t)std::stoul(argv[8]));
@@ -86,7 +87,18 @@ static int cmd_search(int argc, char** argv) {
 		idx.size(), dim, idx.max_level(), nq, k, reps);
 
 	// warm the page cache / TLB once
-	for (size_t i = 0; i < nq; ++i) idx.query(&Q[i * dim], k, efs.back());
+	for (size_t i = 0; i < nq; ++i) run_query(&Q[i * dim], k, efs.back());
+
+	{	// huge-page coverage of the mapping after warm-up (THP experiments)
+		std::ifstream sm("/proc/self/smaps_rollup");
+		std::string line;
+		while (std::getline(sm, line)) {
+			if (line.rfind("Rss:", 0) == 0 || line.rfind("AnonHugePages:", 0) == 0 ||
+				line.rfind("FilePmdMapped:", 0) == 0 || line.rfind("Private_Clean:", 0) == 0 ||
+				line.rfind("Anonymous:", 0) == 0)
+				std::printf("  smaps %s\n", line.c_str());
+		}
+	}
 
 	std::vector<double> lat(nq);
 	std::vector<ghnsw::Pair> ext;
@@ -101,7 +113,7 @@ static int cmd_search(int argc, char** argv) {
 			for (size_t i = 0; i < nq; ++i) {
 				const float* q = &Q[i * dim];
 				auto t0 = clk::now();
-				auto res = idx.query(q, k, ef);
+				auto res = run_query(q, k, ef);
 				auto t1 = clk::now();
 				const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 				lat[i] = us;

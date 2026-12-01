@@ -185,7 +185,7 @@ struct MMapRegion {
 			throw std::runtime_error("mmap: index file is empty");
 		}
 		size = static_cast<std::size_t>(st.st_size);
-		void* p = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+		void* p = map_readonly_hugepage_aligned(fd, size);
 		if (p == MAP_FAILED) {
 			int err = errno;  // Capture errno
 			::close(fd);
@@ -193,7 +193,43 @@ struct MMapRegion {
 			throw std::runtime_error("mmap failed: " + std::string(std::strerror(err)));
 		}
 		data = static_cast<uint8_t*>(p);
-		// ::madvise(data, size, MADV_RANDOM);
+	}
+
+	// Maps the whole file read-only at a 2 MB-aligned address and marks it
+	// MADV_HUGEPAGE. Search touches the L0 block at random, so with 4 KB pages
+	// nearly every neighbour is a dTLB miss and a page walk (~2200 walks per
+	// SIFT-1M query at ef=64). With the hint, page-cache readahead on fault
+	// allocates PMD-sized folios on filesystems with large-folio support
+	// (ext4/xfs on recent kernels) and the kernel maps them with 2 MB entries,
+	// which only happens if the virtual address is congruent to the file
+	// offset modulo 2 MB, hence the aligned placement. It costs no memory and
+	// does not change what is read. Pages the page cache already holds as
+	// small folios (e.g. a file just written with write()) stay 4 KB mapped.
+	static void* map_readonly_hugepage_aligned(int fd, std::size_t len) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+		constexpr std::size_t kHuge = std::size_t(2) << 20;
+		if (len >= kHuge) {
+			const std::size_t resv_len = len + kHuge;
+			void* resv = ::mmap(nullptr, resv_len, PROT_NONE,
+				MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+			if (resv != MAP_FAILED) {
+				uint8_t* r = static_cast<uint8_t*>(resv);
+				uint8_t* h = reinterpret_cast<uint8_t*>(align_up(reinterpret_cast<std::size_t>(r), kHuge));
+				void* p = ::mmap(h, len, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+				if (p == MAP_FAILED) {
+					::munmap(resv, resv_len);
+				} else {
+					if (h > r) ::munmap(r, (std::size_t)(h - r));
+					const std::size_t mapped = align_up(len, (std::size_t)::sysconf(_SC_PAGESIZE));
+					const std::size_t tail = (std::size_t)((r + resv_len) - (h + mapped));
+					if (tail) ::munmap(h + mapped, tail);
+					(void)::madvise(p, len, MADV_HUGEPAGE);  // best effort
+					return p;
+				}
+			}
+		}
+#endif
+		return ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
 	}
 
 };
