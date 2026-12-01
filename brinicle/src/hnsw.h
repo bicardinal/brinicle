@@ -739,6 +739,229 @@ public:
 		return ws.best_heap;
 	}
 
+	// ---- Opt-in experiment: SQ8 traversal + exact rerank -------------------
+	//
+	// enable_sq8_traversal() builds, at load time and in anonymous memory, a
+	// per-dimension 8-bit scalar-quantised copy of every L0 vector (d bytes per
+	// node instead of 4d). query_sq8() walks the L0 graph scoring neighbours
+	// on the codes (2 cache lines per SIFT node instead of 8) and then rescores
+	// the final ef candidates with the exact float vectors. Results differ from
+	// query(): recall is traded for latency, so this is never the default.
+	// Only the "l2" metric is supported. The file format is unchanged.
+	// Memory: n * align_up(d, 64) bytes extra (128 MB for SIFT-1M).
+	bool enable_sq8_traversal() {
+		if (!l0_.ready || scorer_search_ != &plain_scorer<ops::l2_sqr>) return false;
+		const size_t d = d_;
+		sq_stride_ = align_up(d, 64);
+		std::vector<float> lo(d, std::numeric_limits<float>::infinity()), hi(d, -std::numeric_limits<float>::infinity());
+		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
+			const float* v = vec0(i);
+			for (size_t j = 0; j < d; ++j) { lo[j] = std::min(lo[j], v[j]); hi[j] = std::max(hi[j], v[j]); }
+		}
+		sq_min_.assign(d, 0.f); sq_scale_.assign(d, 1.f);
+		for (size_t j = 0; j < d; ++j) {
+			sq_min_[j] = lo[j];
+			sq_scale_[j] = hi[j] > lo[j] ? (hi[j] - lo[j]) / 255.f : 1.f;
+		}
+		// The per-node term sum_j w_j c_j^2 lives in the code block's padding
+		// when there is room (d % 64 <= 60), else in a side array.
+		sq_norm_inline_ = sq_stride_ - d >= sizeof(float);
+		if (!sq_norm_inline_) sq_norm_.assign(n_, 0.f);
+		sq_codes_.reset(new AnonHuge(n_ * sq_stride_));
+		uint8_t* c = sq_codes_->data;
+		for (uint32_t i = 0; i < (uint32_t)n_; ++i) {
+			const float* v = vec0(i);
+			uint8_t* out = c + (size_t)i * sq_stride_;
+			double nrm = 0;
+			for (size_t j = 0; j < d; ++j) {
+				float t = std::nearbyint((v[j] - sq_min_[j]) / sq_scale_[j]);
+				out[j] = (uint8_t)std::min(255.f, std::max(0.f, t));
+				nrm += (double)sq_scale_[j] * sq_scale_[j] * out[j] * out[j];
+			}
+			const float nf = (float)nrm;
+			if (sq_norm_inline_) std::memcpy(out + d, &nf, sizeof(float));
+			else sq_norm_[i] = nf;
+		}
+		// int16 query weights |t| <= T: the whole dot product (at most
+		// d * 255 * T) must fit in int32. T = 32767 up to d = 257, 8772 at d = 960.
+		sq_qmax_ = (int)std::max(1.0, std::min(32767.0, std::floor(2147483647.0 / (255.0 * (double)d))));
+		return true;
+	}
+
+	// rerank: how many of the best quantised candidates get an exact float
+	// distance (0 = all ef of them).
+	std::vector<Pair> query_sq8(const float* q_in, int topk, int efs, int rerank = 0) {
+		if (!sq_codes_) return query(q_in, topk, efs);
+		thread_local QueryWorkspace ws;
+		thread_local std::vector<int16_t> qt;
+		topk = (topk > 0 ? (uint32_t)topk : 0);
+		const uint32_t ef = std::max<uint32_t>(efs, topk);
+		ws.ensure_size(n_);
+		ws.next_tag();
+		ws.prepare_heaps(ef);
+		const size_t d = d_;
+		// ||q - x||^2 ~= sum_j w_j (qs_j - c_j)^2 with w_j = s_j^2, qs_j = (q_j - min_j)/s_j
+		//            = sum_j w_j qs_j^2 - 2 sum_j (w_j qs_j) c_j + sum_j w_j c_j^2.
+		// The middle term is an integer dot product with w_j qs_j quantised
+		// to int16; the last is stored per node.
+		qt.assign(align_up(d, 16), 0);
+		double qconst = 0, vmax = 0;
+		for (size_t j = 0; j < d; ++j) {
+			const double qsj = (q_in[j] - sq_min_[j]) / sq_scale_[j];
+			const double wj = (double)sq_scale_[j] * sq_scale_[j];
+			qconst += wj * qsj * qsj;
+			vmax = std::max(vmax, std::fabs(wj * qsj));
+		}
+		const double alpha = vmax > 0 ? vmax / sq_qmax_ : 1.0;
+		for (size_t j = 0; j < d; ++j) {
+			const double v = (double)sq_scale_[j] * (q_in[j] - sq_min_[j]);  // w_j * qs_j
+			qt[j] = (int16_t)std::nearbyint(v / alpha);
+		}
+		const float qc = (float)qconst, two_alpha = (float)(2.0 * alpha);
+		const uint8_t* codes = sq_codes_->data;
+		auto code = [&](uint32_t id) { return codes + (size_t)id * sq_stride_; };
+		auto sq8_dist = [&](uint32_t id) {
+			const uint8_t* c = code(id);
+			float nrm;
+			if (sq_norm_inline_) std::memcpy(&nrm, c + d, sizeof(float));
+			else nrm = sq_norm_[id];
+			return qc + nrm - two_alpha * (float)sq8_dot(qt.data(), c, d);
+		};
+
+		uint32_t ep = entry_point_;
+		float cur_dist = score_search_(q_in, vec0(ep), d_);
+		for (int l = max_level_; l > 0; --l) {
+			bool changed = true;
+			while (changed) {
+				changed = false;
+				auto [beg, end] = fetch_neighbors(l, ep);
+				for (const uint32_t* p = beg; p != end; ++p) {
+					float d_nb = score_search_(q_in, vec0(*p), d_);
+					if (d_nb < cur_dist) { cur_dist = d_nb; ep = *p; changed = true; }
+				}
+			}
+		}
+		cur_dist = sq8_dist(ep);
+		uint32_t alive_in_best = 0;
+		ws.cand_heap.push_back({cur_dist, ep});
+		ws.best_heap.push_back({cur_dist, ep});
+		if (!is_deleted(ep)) ++alive_in_best;
+		ws.mark_visited(ep);
+		float worst_best = cur_dist;
+
+		while (!ws.cand_heap.empty()) {
+			if (alive_in_best >= topk && ws.best_heap.size() >= ef && ws.cand_heap.front().first > worst_best) break;
+			std::pop_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
+			const uint32_t cand = ws.cand_heap.back().second;
+			ws.cand_heap.pop_back();
+			auto [beg, end] = neighbors0(cand);
+			if (beg != end) {
+				GHNSW_PREFETCH(ws.visited.data() + *beg);
+				GHNSW_PREFETCH(code(*beg));
+			}
+			for (const uint32_t* p = beg; p != end; ++p) {
+				if (p + 1 < end) {
+					GHNSW_PREFETCH(ws.visited.data() + p[1]);
+					GHNSW_PREFETCH(code(p[1]));
+				}
+				const uint32_t nb = *p;
+				if (ws.is_visited(nb)) continue;
+				ws.mark_visited(nb);
+				const float d_nb = sq8_dist(nb);
+				if (ws.best_heap.size() < ef || d_nb < worst_best) {
+					ws.cand_heap.push_back({d_nb, nb});
+					std::push_heap(ws.cand_heap.begin(), ws.cand_heap.end(), MinByFirst{});
+					const bool nb_dead = is_deleted(nb);
+					if (!nb_dead || (alive_in_best >= topk)) {
+						ws.best_heap.push_back({d_nb, nb});
+						std::push_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
+						if (!nb_dead) ++alive_in_best;
+						if (ws.best_heap.size() > ef) {
+							std::pop_heap(ws.best_heap.begin(), ws.best_heap.end(), MaxByFirst{});
+							Pair removed = ws.best_heap.back();
+							ws.best_heap.pop_back();
+							if (!is_deleted(removed.second) && alive_in_best > 0) --alive_in_best;
+						}
+						worst_best = ws.best_heap.front().first;
+					}
+				}
+			}
+		}
+		// exact rerank
+		std::vector<Pair> out(ws.best_heap.begin(), ws.best_heap.end());
+		if (rerank > 0 && (size_t)rerank < out.size()) {
+			std::nth_element(out.begin(), out.begin() + rerank, out.end());
+			out.resize(rerank);
+		}
+		for (size_t i = 0; i < out.size(); ++i) {
+			if (i + 1 < out.size()) GHNSW_PREFETCH(vec0(out[i + 1].second));
+			out[i].first = score_search_(q_in, vec0(out[i].second), d_);
+		}
+		return out;
+	}
+
+	// sum_j t_j * c_j, t int16 (zero padded to a multiple of 16), c uint8.
+	static inline int32_t sq8_dot(const int16_t* t, const uint8_t* c, size_t d) noexcept {
+		size_t j = 0;
+		int32_t s = 0;
+#if defined(__AVX2__)
+		__m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+		for (; j + 32 <= d; j += 32) {
+			__m256i c0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + j)));
+			__m256i c1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + j + 16)));
+			acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(c0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + j))));
+			acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(c1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + j + 16))));
+		}
+		if (j + 16 <= d) {
+			__m256i c0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + j)));
+			acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(c0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + j))));
+			j += 16;
+		}
+		__m256i acc = _mm256_add_epi32(acc0, acc1);
+		__m128i x = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+		x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0x4E));
+		x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0xB1));
+		s = _mm_cvtsi128_si32(x);
+#endif
+		for (; j < d; ++j) s += (int32_t)t[j] * (int32_t)c[j];
+		return s;
+	}
+
+	// 2 MB-aligned anonymous memory with a transparent-huge-page hint.
+	struct AnonHuge {
+		uint8_t* data = nullptr;
+		size_t len = 0;
+		explicit AnonHuge(size_t bytes) {
+			constexpr size_t kHuge = size_t(2) << 20;
+			len = align_up(std::max<size_t>(bytes, 1), kHuge);
+#if defined(__linux__)
+			void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (p == MAP_FAILED) throw std::bad_alloc();
+#if defined(MADV_HUGEPAGE)
+			(void)::madvise(p, len, MADV_HUGEPAGE);
+#endif
+			data = static_cast<uint8_t*>(p);
+#else
+			data = aligned_malloc64(len);
+			if (!data) throw std::bad_alloc();
+#endif
+		}
+		~AnonHuge() {
+#if defined(__linux__)
+			if (data) ::munmap(data, len);
+#else
+			aligned_free64(data);
+#endif
+		}
+		AnonHuge(const AnonHuge&) = delete;
+		AnonHuge& operator=(const AnonHuge&) = delete;
+	};
+	std::unique_ptr<AnonHuge> sq_codes_;
+	size_t sq_stride_ = 0;
+	bool sq_norm_inline_ = false;
+	int sq_qmax_ = 32767;
+	std::vector<float> sq_min_, sq_scale_, sq_norm_;
+
 	struct QueryWorkspace {
 		std::vector<uint32_t> visited;   // [n]
 		uint32_t tag = 1;

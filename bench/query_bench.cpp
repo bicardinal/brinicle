@@ -77,7 +77,18 @@ static int cmd_search(int argc, char** argv) {
 	const int reps = argc > 7 ? std::stoi(argv[7]) : 3;
 
 	ghnsw::Index idx(idx_path, 64, "l2");
-	auto run_query = [&](const float* q, int kk, int ef) { return idx.query(q, kk, ef); };
+	// BENCH_SQ8=<rerank> switches to the opt-in SQ8 traversal (0 = rerank all ef)
+	const char* sq8 = std::getenv("BENCH_SQ8");
+	const int sq8_rerank = sq8 ? std::atoi(sq8) : -1;
+	if (sq8) {
+		auto ts = clk::now();
+		if (!idx.enable_sq8_traversal()) { std::fprintf(stderr, "sq8 unavailable\n"); return 1; }
+		std::printf("sq8 traversal enabled in %.2fs, rerank=%d\n",
+			std::chrono::duration<double>(clk::now() - ts).count(), sq8_rerank);
+	}
+	auto run_query = [&](const float* q, int kk, int ef) {
+		return sq8 ? idx.query_sq8(q, kk, ef, sq8_rerank) : idx.query(q, kk, ef);
+	};
 	const size_t dim = (size_t)idx.dim();
 	size_t nq = Q.size() / dim;
 	if (argc > 8) nq = std::min(nq, (size_t)std::stoul(argv[8]));
