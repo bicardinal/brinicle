@@ -7,11 +7,12 @@ brinicle; the server is for when your application is not in Python or not on the
 same machine.
 
 ```bash
-docker build -t brinicle .
-docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 brinicle
+docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 ghcr.io/bicardinal/brinicle
 ```
 
-or `docker compose up -d`. (`--stop-timeout`: see [Shutdown](#shutdown-and-crashes).)
+Released images are published to `ghcr.io/bicardinal/brinicle` as `:<version>`
+and `:latest`, from the first release after 0.1.3 on. To build from source
+instead: `docker build -t brinicle .` (or `docker compose up -d`). (`--stop-timeout`: see [Shutdown](#shutdown-and-crashes).)
 
 ## Python client
 
