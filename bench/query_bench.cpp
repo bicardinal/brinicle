@@ -6,7 +6,8 @@
 // train/test are row-major float32, gt is int32 [nq x 100] (ann-benchmarks
 // neighbors). search prints recall@k, mean/p50/p99 latency and a checksum of
 // the sorted top-k ids, so an optimisation can be checked to return exactly
-// the same results as before.
+// the same results as before. The checksum hashes external ids sorted by
+// (distance, external id), so relabelled indexes compare equal.
 
 #include "../brinicle/src/hnsw.h"
 
@@ -88,6 +89,7 @@ static int cmd_search(int argc, char** argv) {
 	for (size_t i = 0; i < nq; ++i) idx.query(&Q[i * dim], k, efs.back());
 
 	std::vector<double> lat(nq);
+	std::vector<ghnsw::Pair> ext;
 	for (int ef : efs) {
 		double best_mean = 1e30, p50 = 0, p99 = 0;
 		size_t hits = 0;
@@ -105,9 +107,13 @@ static int cmd_search(int argc, char** argv) {
 				lat[i] = us;
 				total += us;
 
-				std::sort(res.begin(), res.end());
-				if ((int)res.size() > k) res.resize(k);
-				for (const auto& p : res) {
+				// Hash and score EXTERNAL ids (the bench builds with id i -> "i"),
+				// so a relabelled index (node reordering) compares to the baseline.
+				ext.clear();
+				for (const auto& p : res) ext.push_back({p.first, (uint32_t)std::stoul(idx.external_id(p.second))});
+				std::sort(ext.begin(), ext.end());
+				if ((int)ext.size() > k) ext.resize(k);
+				for (const auto& p : ext) {
 					checksum = (checksum ^ p.second) * 1099511628211ull;
 					for (int g = 0; g < k; ++g) {
 						if ((int32_t)p.second == GT[i * gt_w + g]) { ++hits; break; }
