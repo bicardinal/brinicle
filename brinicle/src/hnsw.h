@@ -704,8 +704,10 @@ public:
 	}
 
 	struct QueryWorkspace {
-		std::vector<uint32_t> visited;   // [n]
-		uint32_t tag = 1;
+		// One byte per node (1 MB for 1M nodes rather than 4 MB of uint32
+		// tags). Wrapping every 255 queries costs one memset of n bytes.
+		std::vector<uint8_t> visited;    // [n]
+		uint8_t tag = 1;
 
 		std::vector<Pair> cand_heap;     // min-heap by distance
 		std::vector<Pair> best_heap;     // max-heap by distance
@@ -721,8 +723,7 @@ public:
 		}
 
 		inline void next_tag() {
-			++tag;
-			if (tag == 0) {
+			if (++tag == 0) {
 				std::fill(visited.begin(), visited.end(), 0);
 				tag = 1;
 			}
