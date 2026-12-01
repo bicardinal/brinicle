@@ -52,9 +52,13 @@ print(engine.search(q, k=10))
 The same engine is also available as a small C++ HTTP server (no Python in the image):
 
 ```bash
-docker build -t brinicle .
-docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 brinicle
+docker pull ghcr.io/bicardinal/brinicle:latest
+docker run -d -p 1984:1984 -v brinicle_data:/data --stop-timeout 600 ghcr.io/bicardinal/brinicle:latest
 ```
+
+`:latest` is the newest release; in production, pin a version (e.g. `ghcr.io/bicardinal/brinicle:0.1.4`). The image needs an x86-64 CPU with AVX2.
+
+From Python, use the bundled client (`pip install brinicle`):
 
 ```python
 from brinicle import Client
