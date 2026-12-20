@@ -900,6 +900,38 @@ ac.optimize_graph()
 
 ---
 
+## Keyword search
+
+`KeywordIndex` finds passages by the words they hold, ranked with BM25. Each
+passage belongs to a group, such as its document, which can be searched alone
+and is deleted as one. It is built on SQLite (3.43 or later).
+
+```python
+from brinicle import KeywordIndex
+
+index = KeywordIndex().init("keywords")
+index.add(["d1:0", "d1:1"], ["salt and bread", "knives"], group="d1")
+
+index.search("bread", k=10)                    # [("d1:0", score)], best first
+index.search("bread", k=10, groups=["d1"])
+index.delete("d1")
+index.optimize()                               # after a bulk load
+```
+
+The index knows nothing about languages. If spellings should match, such as
+with and without accents, write them alike in both passages and queries.
+
+In a search over more than 20,000 passages, words found in over 5% of them
+(`common`) cost most of the time and say little, so the other words choose the
+passages. Pass `text_of`, a function from ids to the texts that were added, and
+the best of those are then scored again by every word:
+
+```python
+index.search(query, text_of=texts.retrieve)                # a tenth, 100 to 300
+index.search(query, text_of=texts.retrieve, rescore=1000)  # this many
+index.search(query, text_of=texts.retrieve, rescore=0.2)   # a fifth of those found
+```
+
 ## Streaming-first ingest
 
 brinicle ingests records one at a time, so the full dataset does not need to fit in memory.
