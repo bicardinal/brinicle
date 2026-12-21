@@ -92,28 +92,10 @@ PYBIND11_MODULE(_brinicle, m) {
 		int32_t* idx_ptr  = static_cast<int32_t*>(out_idx.request().ptr);
 		float*   dst_ptr  = static_cast<float*>(out_dist.request().ptr);
 
-		ops::BruteForceKNN bf(Xptr, N, dim);
-
-#ifdef _OPENMP
-	  const int prev = omp_get_max_threads();
-	  if (n_jobs > 0) omp_set_num_threads(n_jobs);
-#endif
-	  {
-		py::gil_scoped_release rel;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-		for (std::ptrdiff_t qi = 0; qi < static_cast<std::ptrdiff_t>(Qn); ++qi) {
-			std::vector<int>   ids;
-			std::vector<float> dists;
-			bf.query(Qptr + qi * dim, k, ids, dists);
-			std::memcpy(idx_ptr + qi * k, ids.data(),   k * sizeof(int32_t));
-			std::memcpy(dst_ptr + qi * k, dists.data(), k * sizeof(float));
+		{
+			py::gil_scoped_release rel;
+			ops::brute_knn(Xptr, N, dim, Qptr, Qn, k, idx_ptr, dst_ptr, n_jobs);
 		}
-	  }
-#ifdef _OPENMP
-	  if (n_jobs > 0) omp_set_num_threads(prev);
-#endif
 	  return py::make_tuple(out_idx, out_dist);
 	},
 	py::arg("X"), py::arg("Q"), py::arg("k"), py::arg("n_jobs") = -1
