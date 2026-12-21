@@ -27,7 +27,7 @@ engine = brinicle.ItemSearchEngine(
     index_path,
     dim=96,
     vector_dim=0,
-    vector_normalized=False,
+    vector_normalized=None,
     tokenizer_path=None,
     text_prep=None,
     title_ratio=0.9,
@@ -50,7 +50,7 @@ engine = brinicle.ItemSearchEngine(
 | `index_path`        | Base path for the index files                               |
 | `dim`               | Dimension used for the encoded lexical representation       |
 | `vector_dim`        | Dimension of optional semantic vectors                      |
-| `vector_normalized` | Whether semantic vectors are already normalized             |
+| `vector_normalized` | Whether semantic vectors are already normalized. `None` keeps the value in `lexical_config`, which is `False` unless set |
 | `tokenizer_path`    | Optional custom tokenizer path                              |
 | `text_prep`         | Optional text preprocessing                                 |
 | `title_ratio`       | Portion of lexical encoding space reserved for title tokens |

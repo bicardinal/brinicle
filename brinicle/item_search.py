@@ -40,7 +40,7 @@ class ItemSearchEngine:
         index_path: str | Path,
         dim: int = 96,
         vector_dim: int = 0,
-        vector_normalized: bool = False,
+        vector_normalized: bool | None = None,
         *,
         tokenizer_path: str | Path | None = None,
         text_prep: Any = None,
@@ -73,7 +73,8 @@ class ItemSearchEngine:
         self.alpha = alpha
         self._adjust_weights(lexical_config, alpha)
 
-        self.lexical_config.vector_normalized = vector_normalized
+        if vector_normalized is not None:  # None: as lexical_config says
+            self.lexical_config.vector_normalized = vector_normalized
 
         self._engine = VectorEngine(
             self.index_path,

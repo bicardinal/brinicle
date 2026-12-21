@@ -424,6 +424,29 @@ class ItemSearchEngineSimpleTests:
 
         engine.close()
 
+    def test_vector_normalized_from_the_config(self):
+        """The config's vector_normalized holds unless the argument is given."""
+        for in_config, argument, expected in (
+            (True, None, "1"), (False, None, "0"), (True, False, "0"), (False, True, "1"),
+        ):
+            config = brinicle.LexicalConfig()
+            config.vector_normalized = in_config
+            path = self._get_test_path(f"normalized_{in_config}_{argument}")
+            engine = brinicle.ItemSearchEngine(
+                path, dim=32, vector_dim=2, vector_normalized=argument, lexical_config=config
+            )
+            engine.init(mode="build")
+            engine.ingest(external_id="p1", title="item one", vector=np.array([1.0, 0.0], dtype=np.float32))
+            engine.finalize()
+            engine.close()
+            folder, name = os.path.split(path)
+            saved = [
+                line.strip().split("=")[1]
+                for f in os.listdir(folder) if f.startswith(name) and "manifest" in f
+                for line in open(os.path.join(folder, f)) if line.startswith("lexical.vector_normalized=")
+            ]
+            assert saved == [expected], f"config {in_config}, argument {argument}: saved {saved}"
+
     def test_search_batch_queries_and_vectors(self):
         VECTOR_DIM = 4
 
