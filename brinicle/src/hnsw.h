@@ -1037,6 +1037,22 @@ public:
 	int max_level() const noexcept { return max_level_; }
 
 
+	// The node of an external id; false when it is not here or is deleted.
+	bool find_active(const std::string& external_id, uint32_t& internal) const {
+		const auto it = external_to_internal_.find(external_id);
+		if (it == external_to_internal_.end() || is_deleted(it->second)) return false;
+		internal = it->second;
+		return true;
+	}
+
+	// The exact search distance from q to each of the nodes, without the graph.
+	void distances(const float* q, const uint32_t* ids, std::size_t count, float* out) const {
+		for (std::size_t i = 0; i < count; ++i) {
+			if (i + 1 < count) { prefetch_vec0_head(ids[i + 1]); prefetch_vec0_tail(ids[i + 1]); }
+			out[i] = scorer_search_(q, vec0(ids[i]), d_, scorer_search_ctx_);
+		}
+	}
+
 	std::size_t mark_deleted_by_external_ids_and_persist(
 		const std::string& index_path,
 		const std::vector<std::string>& external_ids,

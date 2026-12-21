@@ -373,6 +373,27 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("compress_search") = false,
 		"Search, and return external IDs with distances")
 
+		.def("search_among", [](ghnsw_mgr::ShardedVectorEngine& self,
+								const py::array& q,
+								const std::vector<std::string>& ids,
+								int k,
+								float threshold) {
+			check_f32_1d(q, "q");
+			auto a = py::array_t<float, py::array::c_style | py::array::forcecast>(q);
+			if (static_cast<std::size_t>(a.shape(0)) != self.dim()) throw std::runtime_error("search_among: dim mismatch");
+			std::vector<std::pair<std::string, float>> out;
+			{
+				py::gil_scoped_release rel;
+				out = self.search_among(a.data(), ids, k, threshold);
+			}
+			return out;
+		},
+		py::arg("q"),
+		py::arg("ids"),
+		py::arg("k") = 10,
+		py::arg("threshold") = std::numeric_limits<float>::infinity(),
+		"The k nearest of the given external IDs, with distances. Compares q with each of them, so nothing is missed")
+
 		.def("needs_rebuild", &ghnsw_mgr::ShardedVectorEngine::needs_rebuild)
 		.def("optimize_graph", &ghnsw_mgr::ShardedVectorEngine::optimize_graph)
 		.def("close", &ghnsw_mgr::ShardedVectorEngine::close)

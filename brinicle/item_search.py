@@ -398,6 +398,33 @@ class ItemSearchEngine:
             n_jobs=n_jobs,
         )
 
+    def search_among(
+        self,
+        query: str,
+        ids: Sequence[str],
+        k: int = 10,
+        threshold: float = math.inf,
+        category: Label = None,
+        subcategory: Label = None,
+        attributes: Attributes = None,
+        vector: np.ndarray = None,
+        *,
+        normalize: bool = False,
+    ) -> list[tuple[str, float]]:
+        """The ``k`` nearest of the items in ``ids``, with their distances.
+
+        The query is compared with every one of them, so nothing is missed.
+        Unknown and deleted ids are passed over."""
+        qvec = self._encode_query(
+            query=query,
+            attributes=attributes,
+            category=category,
+            subcategory=subcategory,
+            vector=vector,
+            normalize=normalize,
+        )
+        return self._engine.search_among(qvec, list(ids), k=k, threshold=threshold)
+
     def delete_items(
         self,
         external_ids: list[str],

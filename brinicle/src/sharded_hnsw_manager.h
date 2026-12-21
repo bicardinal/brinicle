@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -298,6 +299,80 @@ public:
 			std::fill(shard_pending_.begin(), shard_pending_.end(), false);
 			throw;
 		}
+	}
+
+	// The k nearest of the given ids, nearest first, by comparing q with every
+	// one of them: complete, and without the graph. Ids that are unknown or
+	// deleted are passed over, and an id given twice counts once.
+	std::vector<std::pair<std::string, float>> search_among(
+		const float* q,
+		const std::vector<std::string>& ids,
+		const int k,
+		float threshold = std::numeric_limits<float>::infinity()
+	) {
+		if (!q || k <= 0 || ids.empty()) {
+			return {};
+		}
+
+		auto state = read_lock_();
+
+		// Nodes per segment: main then delta of each shard.
+		std::vector<std::vector<uint32_t>> nodes(n_shards_ * 2);
+		for (const auto& id : ids) {
+			const std::size_t shard_id = static_cast<std::size_t>(fnv1a64(id) % n_shards_);
+			const VectorEngine& shard = *shards_[shard_id];
+			uint32_t node = 0;
+			if (shard.delta_idx_ && shard.delta_idx_->find_active(id, node)) {
+				nodes[shard_id * 2 + 1].push_back(node);
+			} else if (shard.main_idx_ && shard.main_idx_->find_active(id, node)) {
+				nodes[shard_id * 2].push_back(node);
+			}
+		}
+
+		struct Candidate {
+			float distance;
+			uint32_t segment;
+			uint32_t node;
+			bool operator<(const Candidate& o) const noexcept {
+				return std::tie(distance, segment, node) < std::tie(o.distance, o.segment, o.node);
+			}
+		};
+		auto index_of = [&](std::size_t segment) -> const ghnsw::Index& {
+			const VectorEngine& shard = *shards_[segment / 2];
+			return segment % 2 ? *shard.delta_idx_ : *shard.main_idx_;
+		};
+
+		const bool use_threshold = std::isfinite(threshold);
+		const std::size_t limit = static_cast<std::size_t>(k);
+		std::vector<Candidate> best;  // max-heap of the k nearest so far
+		std::vector<float> dist;
+		for (std::size_t s = 0; s < nodes.size(); ++s) {
+			auto& ns = nodes[s];
+			if (ns.empty()) continue;
+			std::sort(ns.begin(), ns.end());  // read the file in order
+			ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+			dist.resize(ns.size());
+			index_of(s).distances(q, ns.data(), ns.size(), dist.data());
+			for (std::size_t i = 0; i < ns.size(); ++i) {
+				if (use_threshold && !(dist[i] < threshold)) continue;
+				const Candidate c{dist[i], static_cast<uint32_t>(s), ns[i]};
+				if (best.size() == limit) {
+					if (!(c < best.front())) continue;
+					std::pop_heap(best.begin(), best.end());
+					best.pop_back();
+				}
+				best.push_back(c);
+				std::push_heap(best.begin(), best.end());
+			}
+		}
+		std::sort_heap(best.begin(), best.end());
+
+		std::vector<std::pair<std::string, float>> out;
+		out.reserve(best.size());
+		for (const auto& c : best) {
+			out.emplace_back(index_of(c.segment).external_id(c.node), c.distance);
+		}
+		return out;
 	}
 
 	std::vector<std::pair<std::string, float>> search_with_distance(

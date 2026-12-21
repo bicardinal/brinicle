@@ -780,6 +780,23 @@ Example output:
 
 ---
 
+## Search among given IDs
+
+`search_among` compares the query with every one of the IDs you give it and
+returns the `k` nearest, with distances. Nothing is missed, and there is no
+`efs`. Use it when you already know which items matter, such as those of one
+file, one customer or the result of a filter.
+
+```python
+results = engine.search_among("wireless mouse", ["p3", "p8", "p21"], k=2, vector=query_vector)
+```
+
+Unknown and deleted IDs are passed over, and an ID given twice counts once. The
+time grows with the number of IDs, so for a large part of the index the graph
+search is faster.
+
+---
+
 ## Batch Search
 
 Use `search_batch(...)` to search multiple queries.
@@ -1091,6 +1108,19 @@ engine.search_with_distance(
 ```
 
 Returns `(external_id, distance)` pairs.
+
+---
+
+### `search_among`
+
+```python
+engine.search_among(
+    query, ids, k=10, threshold=inf, category=None, subcategory=None,
+    attributes=None, vector=None, normalize=False,
+)
+```
+
+Exact search among `ids`. Returns `(external_id, distance)` pairs, nearest first.
 
 ---
 
