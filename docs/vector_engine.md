@@ -290,6 +290,22 @@ search is faster.
 
 ---
 
+## Read stored vectors
+
+`get_vectors` returns the vectors stored for the IDs you give it, without a
+search: for example to average the vectors of one file, or to compare stored
+vectors yourself.
+
+```python
+found, vectors = engine.get_vectors(["doc-3", "doc-8", "doc-21"])
+# found: the IDs that are there, in the order given; vectors: shape (len(found), dim)
+```
+
+Unknown and deleted IDs are passed over, and an ID given twice counts once.
+An index built with quantization still gives the full float vectors.
+
+---
+
 ## Batch Search
 
 Use `search_batch(...)` to search multiple query vectors.
@@ -635,6 +651,17 @@ engine.search_among(q, ids, k=10, threshold=inf)
 ```
 
 Exact search among `ids`. Returns `(external_id, distance)` pairs, nearest first.
+
+---
+
+### `get_vectors`
+
+```python
+found, vectors = engine.get_vectors(ids)
+```
+
+The stored vectors of `ids`: the IDs found, in the order given, and a float32 array
+of shape `(len(found), dim)`.
 
 ---
 

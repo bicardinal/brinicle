@@ -1045,6 +1045,9 @@ public:
 		return true;
 	}
 
+	// A node's stored vector, d floats (the float copy, also in a quantized index).
+	const float* vector_of(uint32_t node) const { return vec0(node); }
+
 	// The exact search distance from q to each of the nodes, without the graph.
 	void distances(const float* q, const uint32_t* ids, std::size_t count, float* out) const {
 		for (std::size_t i = 0; i < count; ++i) {

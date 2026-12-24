@@ -1,6 +1,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <cstring>
 #include <limits>
 #include "sharded_hnsw_manager.h"
 #include "knn.h"
@@ -393,6 +394,20 @@ PYBIND11_MODULE(_brinicle, m) {
 		py::arg("k") = 10,
 		py::arg("threshold") = std::numeric_limits<float>::infinity(),
 		"The k nearest of the given external IDs, with distances. Compares q with each of them, so nothing is missed")
+
+		.def("get_vectors", [](ghnsw_mgr::ShardedVectorEngine& self, const std::vector<std::string>& ids) {
+			std::vector<float> flat;
+			std::vector<std::string> found;
+			{
+				py::gil_scoped_release rel;
+				found = self.get_vectors(ids, flat);
+			}
+			py::array_t<float> vectors({static_cast<py::ssize_t>(found.size()), static_cast<py::ssize_t>(self.dim())});
+			if (!flat.empty()) std::memcpy(vectors.mutable_data(), flat.data(), flat.size() * sizeof(float));
+			return py::make_tuple(found, vectors);
+		},
+		py::arg("ids"),
+		"The stored vectors of the given external IDs: (IDs found, array of shape (found, dim)), in the order given. Unknown and deleted IDs are passed over; an ID given twice counts once")
 
 		.def("needs_rebuild", &ghnsw_mgr::ShardedVectorEngine::needs_rebuild)
 		.def("optimize_graph", &ghnsw_mgr::ShardedVectorEngine::optimize_graph)

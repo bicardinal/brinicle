@@ -16,6 +16,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <cmath>
@@ -373,6 +374,34 @@ public:
 			out.emplace_back(index_of(c.segment).external_id(c.node), c.distance);
 		}
 		return out;
+	}
+
+	// The stored vectors of the given ids, in the order given, appended to out
+	// (dim floats each); returns the ids found. Ids that are unknown or
+	// deleted are passed over, and an id given twice counts once.
+	std::vector<std::string> get_vectors(const std::vector<std::string>& ids, std::vector<float>& out) {
+		out.clear();
+		std::vector<std::string> found;
+		if (ids.empty()) return found;
+
+		auto state = read_lock_();
+		std::unordered_set<std::string> seen;
+		for (const auto& id : ids) {
+			if (!seen.insert(id).second) continue;
+			const VectorEngine& shard = *shards_[static_cast<std::size_t>(fnv1a64(id) % n_shards_)];
+			uint32_t node = 0;
+			const ghnsw::Index* index = nullptr;
+			if (shard.delta_idx_ && shard.delta_idx_->find_active(id, node)) {
+				index = shard.delta_idx_.get();
+			} else if (shard.main_idx_ && shard.main_idx_->find_active(id, node)) {
+				index = shard.main_idx_.get();
+			}
+			if (!index) continue;
+			const float* v = index->vector_of(node);
+			out.insert(out.end(), v, v + dim_);
+			found.push_back(id);
+		}
+		return found;
 	}
 
 	std::vector<std::pair<std::string, float>> search_with_distance(

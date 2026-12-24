@@ -425,6 +425,13 @@ class ItemSearchEngine:
         )
         return self._engine.search_among(qvec, list(ids), k=k, threshold=threshold)
 
+    def get_vectors(self, ids: Sequence[str]) -> tuple[list[str], np.ndarray]:
+        """The vectors given at ingest for the items in ``ids``, as stored:
+        (ids found, array of shape (found, vector_dim)), in the order given.
+        Unknown and deleted ids are passed over; an id given twice counts once."""
+        found, rows = self._engine.get_vectors([str(x) for x in ids])
+        return list(found), np.ascontiguousarray(rows[:, self._dim :])
+
     def delete_items(
         self,
         external_ids: list[str],
