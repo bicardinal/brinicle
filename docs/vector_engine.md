@@ -225,14 +225,19 @@ Example output:
 
 | Parameter   | Meaning                                                       |
 | ----------- | ------------------------------------------------------------- |
-| `q`         | Query vector as a one-dimensional `float32` array              |
-| `k`         | Maximum number of results                                     |
+| `q`         | Query vector as a one-dimensional `float32` array of finite numbers |
+| `k`         | Maximum number of results, at least 1                         |
 | `efs`       | Query-time search width                                       |
 | `threshold` | Maximum accepted distance                                     |
 | `n_jobs`    | Number of shards to search in parallel on multi-shard indexes |
 | `compress_search` | Search on the compressed vectors (index built with `quantization="sq8"`) |
 
 For `n_shards=1`, you can usually ignore `n_jobs`.
+
+`search`, `search_batch`, `search_with_distance` and `search_among` raise
+`ValueError` when `k` is below 1 or a query holds NaN or Inf, as `ingest` does
+for vectors. Such a query would give every distance as NaN, so the results
+would be in no order.
 
 Example:
 

@@ -445,3 +445,4 @@ if __name__ == "__main__":
 
     tests = AutocompleteEngineSimpleTests()
     tests.run_all()
+    raise SystemExit(tests.passed_count != tests.test_count)  # a failure fails the run

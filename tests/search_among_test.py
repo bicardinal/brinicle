@@ -84,7 +84,12 @@ class SearchAmongTests:
         assert engine.search_among(q, ["a"]) == []  # nothing built yet
         self._add(engine, "build", {c: np.full(4, i, dtype=np.float32) for i, c in enumerate("abcd")})
         assert engine.search_among(q, []) == []
-        assert engine.search_among(q, ["a"], 0) == []
+        try:
+            engine.search_among(q, ["a"], 0)
+        except ValueError as e:
+            assert "k must be at least 1" in str(e)
+        else:
+            raise AssertionError("k=0 was not refused")
         assert engine.search_among(q, ["x", "y"]) == []
         assert engine.search_among(q, ["b", "a", "b", "a"], 10) == [("a", 0.0), ("b", 4.0)]
         assert engine.search_among(q, list("dcba"), 10, threshold=16.0) == [("a", 0.0), ("b", 4.0)]

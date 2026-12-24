@@ -739,7 +739,7 @@ results = engine.search(
 | Parameter     | Meaning                               |
 | ------------- | ------------------------------------- |
 | `query`       | Text query                            |
-| `k`           | Maximum number of results             |
+| `k`           | Maximum number of results, at least 1 |
 | `efs`         | Query-time search width               |
 | `threshold`   | Maximum accepted distance             |
 | `category`    | Optional query category               |

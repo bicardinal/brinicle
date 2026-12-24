@@ -1,6 +1,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include "sharded_hnsw_manager.h"
@@ -24,6 +25,20 @@ static inline void check_f32_2d(const py::array &a, const char* name) {
 static inline void check_f32_1d(const py::array &a, const char* name) {
 	if (!py::isinstance<py::array>(a)) throw std::runtime_error(std::string(name) + " must be ndarray");
 	if (a.ndim() != 1) throw std::runtime_error(std::string(name) + " must be 1-D float32");
+}
+
+// What every search is asked: at least one result, and a query of finite
+// numbers. Ingest refuses NaN and Inf already; in a query they gave every
+// distance as NaN, and a ranking of nothing.
+// nq queries of dim numbers each, one after another.
+static inline void check_query(const float* q, std::size_t nq, std::size_t dim, int k, const char* name) {
+	if (k < 1) throw py::value_error(std::string(name) + ": k must be at least 1");
+	for (std::size_t i = 0; i < nq * dim; ++i) {
+		if (!std::isfinite(q[i])) {
+			const std::string which = nq > 1 ? "query " + std::to_string(i / dim) : "query";
+			throw py::value_error(std::string(name) + ": " + which + " contains NaN/Inf at index " + std::to_string(i % dim));
+		}
+	}
 }
 
 PYBIND11_MODULE(_brinicle, m) {
@@ -296,6 +311,7 @@ PYBIND11_MODULE(_brinicle, m) {
 			if ((std::size_t)a.shape(0) != self.dim()) {
 				throw std::runtime_error("search: dimension mismatch");
 			}
+			check_query(a.data(), 1, self.dim(), k, "search");
 			std::vector<std::string> out;
 			{
 				py::gil_scoped_release rel;
@@ -324,6 +340,7 @@ PYBIND11_MODULE(_brinicle, m) {
 				throw std::runtime_error("search_batch: dimension mismatch");
 			}
 			std::size_t nq = static_cast<std::size_t>(a.shape(0));
+			check_query(a.data(), nq, self.dim(), k, "search_batch");
 			std::vector<std::vector<std::string>> out;
 			{
 				py::gil_scoped_release rel;
@@ -359,6 +376,7 @@ PYBIND11_MODULE(_brinicle, m) {
 			if ((std::size_t)a.shape(0) != self.dim()) {
 				throw std::runtime_error("search_with_distance: dimension mismatch");
 			}
+			check_query(a.data(), 1, self.dim(), k, "search_with_distance");
 			std::vector<std::pair<std::string, float>> out;
 			{
 				py::gil_scoped_release rel;
@@ -382,6 +400,7 @@ PYBIND11_MODULE(_brinicle, m) {
 			check_f32_1d(q, "q");
 			auto a = py::array_t<float, py::array::c_style | py::array::forcecast>(q);
 			if (static_cast<std::size_t>(a.shape(0)) != self.dim()) throw std::runtime_error("search_among: dim mismatch");
+			check_query(a.data(), 1, self.dim(), k, "search_among");
 			std::vector<std::pair<std::string, float>> out;
 			{
 				py::gil_scoped_release rel;
