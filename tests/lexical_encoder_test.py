@@ -169,6 +169,7 @@ class LexicalEncoderTests:
         enc = LexicalEncoder(max_dim=96)
 
         raw = Tokenizer.from_file(self._bundled_tokenizer_path())
+        raw = raw.compile() if hasattr(raw, "compile") else raw  # tokenizers 1.0 encodes with the compiled one
         expected = {
             int(tid)
             for name in LexicalEncoder.special_token_names
@@ -211,7 +212,8 @@ class LexicalEncoderTests:
         cached = LexicalEncoder(max_dim=96, vector_dim=0)
 
         uncached = LexicalEncoder(max_dim=96, vector_dim=0)
-        uncached.tokenizer = Tokenizer.from_file(self._bundled_tokenizer_path())
+        raw = Tokenizer.from_file(self._bundled_tokenizer_path())
+        uncached.tokenizer = raw.compile() if hasattr(raw, "compile") else raw  # tokenizers 1.0 encodes with the compiled one
 
         items = [
             ("Apple iPhone 15 Pro Max 256GB", {"color": "titanium"}, "phones", "apple"),

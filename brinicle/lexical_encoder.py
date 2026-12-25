@@ -33,8 +33,15 @@ def _load_tokenizer_uncached(cache_key: str) -> Tokenizer:
         data = files("brinicle").joinpath(_BUNDLED_TOKENIZER_RESOURCE).read_text(
             encoding="utf-8"
         )
-        return Tokenizer.from_str(data)
-    return Tokenizer.from_file(cache_key)
+        return _usable(Tokenizer.from_str(data))
+    return _usable(Tokenizer.from_file(cache_key))
+
+
+def _usable(tokenizer: Tokenizer) -> Tokenizer:
+    """The object that encodes. tokenizers 1.0 moved encode, token_to_id and
+    get_vocab_size from Tokenizer to the CompiledTokenizer that compile()
+    returns; before 1.0 the Tokenizer has them itself. Both give the same ids."""
+    return tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
 
 
 def get_cached_tokenizer(
