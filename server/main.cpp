@@ -43,7 +43,7 @@ using Engine = ghnsw_mgr::ShardedVectorEngine;
 
 namespace {
 
-constexpr const char* kVersion = "0.1.6";
+constexpr const char* kVersion = "0.1.7";
 
 // ---------------------------------------------------------------- errors
 
