@@ -3,7 +3,7 @@ import shutil
 import tempfile
 import time
 import traceback
-from multiprocessing import Queue
+from queue import Queue  # the workers are threads: its empty() is exact once they have joined
 from threading import Barrier
 from threading import Thread
 
